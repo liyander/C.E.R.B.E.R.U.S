@@ -1880,3 +1880,223 @@ tr:hover .tagbtn, .logrow:hover .tagbtn, .frow:hover .tagbtn, .tagbtn:focus-visi
 .page-head { margin-bottom: 14px; }
 .page-head h1 { font-size: 20px; font-weight: 650; }
 .page-head p { font-size: 13px; }
+
+/* ══════════════════════════════════════════════════════════════════════════════
+   CERBERUS Enterprise Visual Redesign — Generous Typography, High Contrast,
+   Spacious Layout Rhythm & Studio-Grade Observability Polish
+   ══════════════════════════════════════════════════════════════════════════════ */
+
+:root {
+  --bg: #f3f5f8;
+  --panel: #ffffff;
+  --surface: #ffffff;
+  --surface-2: #edf1f6;
+  --hover: #eaf0f6;
+  --line: #dfe5ee;
+  --line-strong: #c6d0df;
+  --text: #0b1220;
+  --muted: #526075;
+  --radius: 10px;
+  --mono: "JetBrains Mono", ui-monospace, "Cascadia Code", Consolas, monospace;
+}
+:root[data-theme=dark] {
+  --bg: #090b0f;
+  --panel: #0e1117;
+  --surface: #131720;
+  --surface-2: #1a202c;
+  --hover: #1e2534;
+  --line: #232a38;
+  --line-strong: #343e52;
+  --text: #f3f6fb;
+  --muted: #98a4b8;
+  --code-bg: #171c26;
+}
+
+/* Base Typography & Readability */
+body {
+  font: 15px/1.55 "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  letter-spacing: -.006em;
+}
+code, pre, .mono { font-family: var(--mono); font-size: 13.5px; }
+.small { font-size: 13.5px; }
+
+/* Shell, Sidebar & Topbar — Spacious & Authoritative */
+.shell { grid-template-columns: 274px 1fr; }
+.brand-row { padding: 18px 14px 14px 18px; }
+.brand svg { height: 26px; }
+.brand b { font-size: 26px; letter-spacing: .12em; }
+.brand small { font-size: 12px; color: var(--muted); margin-top: 3px; }
+.quick { margin: 2px 14px 14px; }
+.quick input[type=text] { padding: 9px 56px 9px 38px; font-size: 14px; border-radius: 9px; background: var(--surface-2); border-color: var(--line); }
+.quick svg { left: 12px; top: 11px; width: 17px; height: 17px; }
+.quick kbd { right: 10px; top: 9px; font-size: 11px; padding: 2px 6px; border-radius: 5px; }
+.nav { padding: 4px 12px 16px; }
+.nav-group { margin-top: 14px; }
+.nav-label { font-size: 11.5px; font-weight: 700; letter-spacing: .07em; padding: 7px 10px 5px; color: var(--muted); }
+.nav a { font-size: 14.5px; font-weight: 500; padding: 9px 12px; border-radius: 8px; gap: 11px; margin-bottom: 2px; }
+.nav a.active { font-weight: 600; }
+.nav-ico { width: 26px; height: 26px; border-radius: 7px; }
+.side-status { padding: 10px 12px; }
+.side-status a { padding: 7px 10px; border-radius: 8px; }
+.ss-text b { font-size: 13.5px; }
+.ss-text small { font-size: 12.5px; }
+.side-foot { padding: 10px 12px; }
+.side-user { padding: 8px 10px; border-radius: 9px; }
+.side-user .me b { font-size: 14px; }
+.side-user .me small { font-size: 12.5px; }
+.initial { width: 34px; height: 34px; font-size: 14px; }
+
+.topbar { height: 60px; padding: 0 26px; gap: 10px; }
+.top-title { font-size: 16px; font-weight: 600; letter-spacing: -.015em; }
+.btn.app-btn { padding: 7px 12px 7px 10px; font-size: 14px; border-radius: 8px; }
+.live { font-size: 13px; padding: 4px 12px; font-weight: 500; }
+
+/* Page Layout & Headers */
+.page, .page.wide { padding: 28px 34px 64px; }
+.page-head { margin-bottom: 22px; gap: 16px; }
+.page-head h1 { font-size: 26px; font-weight: 700; letter-spacing: -.025em; gap: 13px; line-height: 1.2; }
+.page-head p { font-size: 15px; margin-top: 5px; color: var(--muted); }
+.page-head:has(.nav-ico) h1 + p { padding-left: 55px; }
+.nav-ico.big { width: 42px; height: 42px; border-radius: 10px; }
+.section-head h2, .card-pad > h2, .app-grid h2, .lc-card h2, .segs h2, .page-table .section-head h2 {
+  font-size: 16px; font-weight: 650; letter-spacing: -.015em;
+}
+
+/* Controls, Buttons, Inputs & Badges */
+.btn { padding: 9px 15px; font-size: 14.5px; font-weight: 550; border-radius: 8px; gap: 8px; }
+.btn.sm { padding: 6px 11px; font-size: 13.5px; }
+.btn.icon { padding: 9px; }
+input[type=text], input[type=password], input[type=url], input[type=number], select, textarea {
+  padding: 10px 13px; font-size: 14.5px; border-radius: 8px;
+}
+label { font-size: 14px; font-weight: 550; margin-bottom: 6px; }
+.field .hint { font-size: 13px; margin-top: 5px; }
+.badge { font-size: 12.5px; font-weight: 600; padding: 2px 10px; border-radius: 6px; }
+.chip { font-size: 13.5px; padding: 6px 14px; }
+.chip.sm { font-size: 13px; padding: 4px 11px; }
+
+/* Cards, KPIs & Tables */
+.card { border-radius: var(--radius); }
+.card-pad { padding: 20px 22px; }
+.stats, .app-stats { gap: 16px; margin: 16px 0 22px; }
+.stat { padding: 18px 20px; gap: 16px; }
+.stat b { font-size: 30px; font-weight: 700; letter-spacing: -.025em; }
+.stat span { font-size: 14px; }
+.stat.kpi { padding: 18px 20px; min-height: 116px; gap: 6px; }
+.kpi-top span { font-size: 13.5px; font-weight: 600; }
+.stat.kpi .ico { width: 32px; height: 32px; border-radius: 8px; }
+.stat.kpi b { font-size: 30px; font-weight: 700; }
+.stat.kpi b.stat-text { font-size: 25px; }
+.stat.kpi small { font-size: 13px; }
+
+table { font-size: 14.5px; }
+th { font-size: 12px; font-weight: 700; letter-spacing: .06em; padding: 12px 16px; }
+td { padding: 12px 16px; font-size: 14.5px; }
+.hbars.wide .hbar { padding: 7px 8px; font-size: 14.5px; }
+.hbar-track { height: 8px; border-radius: 4px; }
+.hbar-fill { height: 8px; border-radius: 4px; }
+.seg-bar { height: 10px; border-radius: 5px; }
+.seg-legend { font-size: 14px; gap: 8px 22px; }
+
+/* Overview Command Header & Executive Dashboard */
+.cmd-hero { padding: 24px 26px; gap: 18px; margin-bottom: 22px; }
+.cmd-hero-title h1 { font-size: 25px; font-weight: 700; }
+.cmd-hero-title p { font-size: 14.5px; margin-top: 4px; }
+.cmd-hero .pill { padding: 6px 13px; font-size: 13.5px; border-radius: 8px; }
+.cmd-hero .ask input[type=text] { padding: 12px 16px 12px 44px; font-size: 15px; border-radius: 9px; }
+.cmd-hero .ask svg { left: 14px; top: 13px; width: 19px; height: 19px; }
+
+.threat-hero { padding: 24px 28px; gap: 32px; margin-bottom: 22px; }
+.threat-label b { font-size: 28px; font-weight: 700; }
+.threat-why h2 { font-size: 16px; margin-bottom: 10px; }
+.threat-why li a { font-size: 15px; padding: 7px 12px; }
+.threat-foot { font-size: 13.5px; margin-top: 14px; }
+.vital-grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 370px), 1fr)); gap: 18px; }
+.vital header { padding: 16px 18px 12px; }
+.vital header b { font-size: 16.5px; font-weight: 650; }
+.vital-logo { width: 36px; height: 36px; border-radius: 9px; }
+.vital-state { font-size: 12px; padding: 3px 10px; }
+.vital-tile { padding: 13px 18px; gap: 2px; }
+.vital-tile span { font-size: 12.5px; }
+.vital-tile b { font-size: 23px; font-weight: 700; }
+.vital-tile small { font-size: 12.5px; }
+.vital-note { font-size: 14px; padding: 12px 18px; }
+.vital footer { padding: 11px 18px; font-size: 13.5px; }
+
+/* Grafana Dashboards — Bold, Readable, Spacious */
+.gf-bar { padding: 11px 16px; margin-bottom: 12px; gap: 12px; }
+.gf-search { min-width: 210px; max-width: 280px; }
+.gf-search input[type=text] { height: 36px; padding: 6px 12px 6px 34px; font-size: 14px; border-radius: 8px; }
+.gf-search svg { left: 11px; top: 10px; width: 16px; height: 16px; }
+.gf-meta { font-size: 13.5px; gap: 8px; }
+.gf-tag { font-size: 12px; padding: 2px 9px; border-radius: 5px; }
+.gf-grp { border-radius: 8px; }
+.gf-grp > .btn, .gf-grp > .pop-wrap > .btn { height: 36px; padding: 0 12px; font-size: 13.5px; }
+.gf-updated { font-size: 13px; }
+.gf-sections { margin-bottom: 14px; gap: 4px; }
+.gf-sec-tab { padding: 9px 14px; font-size: 14px; }
+
+.app-filters { padding: 12px 16px; gap: 12px 18px; margin-bottom: 16px; }
+.app-filters select, .app-filters input[type=text] { height: 36px; padding: 6px 12px; font-size: 14px; border-radius: 8px; }
+.app-filters .btn { height: 36px; padding: 0 14px; }
+.app-filters.gf-vars { padding: 10px 16px; margin-bottom: 16px; gap: 10px 18px; }
+.app-filters.gf-vars .fl > span { font-size: 12px; }
+.app-filters.gf-vars select, .app-filters.gf-vars input[type=text] { height: 35px; padding: 5px 11px; font-size: 14px; border-radius: 7px; }
+
+.dash-grid { gap: 14px; }
+@container view (min-width: 1420px) {
+  .dash-grid { gap: 14px; grid-auto-rows: minmax(34px, auto); }
+}
+.panel-head { margin-bottom: 8px; }
+.panel-title h2, .panel-title > span { font-size: 14.5px; font-weight: 650; }
+.panel-info { width: 17px; height: 17px; font-size: 11px; }
+.panel-act { width: 26px; height: 26px; }
+.panel-act svg { width: 14px; height: 14px; }
+
+.dgauge { padding: 14px 16px 12px; }
+.dgauge > svg.dg-svg { height: 118px; max-height: 175px; }
+.dgauge text.dg-val { font-size: 20px; font-weight: 700; }
+.dgauge text.dg-empty { font-size: 14px; }
+.dgauge .dg-minmax { font-size: 10.5px; }
+
+.dtile { padding: 14px 18px; gap: 5px; }
+.dtile > span { font-size: 13px; font-weight: 600; }
+.dtile > b { font-size: 26px; font-weight: 700; line-height: 1.15; }
+.d3 .dtile b, .d4 .dtile b, .d6 .dtile b, .d12 .dtile b { font-size: 30px; }
+.d2 .dtile b { font-size: 24px; }
+.dtile > small { font-size: 13px; }
+.dtile .spark { height: 32px; margin-top: 8px; }
+
+.dbars { padding: 14px 18px 16px; gap: 12px; }
+.dbar > div { font-size: 14px; }
+.dbar > i { height: 7px; margin-top: 5px; }
+
+.dcell .lc-card { padding: 16px 20px 14px; }
+.lc-axis { font-size: 12px; }
+.lc-leg-btn { font-size: 13px; padding: 3px 8px; }
+.lc-leg-stat { font-size: 12px; }
+.lc-tip { font-size: 13.5px; padding: 10px 13px; }
+
+.dtable > .panel-head { padding: 12px 16px; }
+.dtable th { padding: 10px 16px; font-size: 12px; }
+.dtable td { padding: 10px 16px; font-size: 14px; }
+.dtable .logcell { font-size: 13px; line-height: 1.5; }
+
+/* Infrastructure Host Cards, Chat & Logs */
+.host-grid { grid-template-columns: repeat(auto-fill, minmax(310px, 1fr)); gap: 18px; }
+.host { padding: 20px 22px; }
+.host-head b { font-size: 17px; }
+.host-head small { font-size: 13px; }
+.meter-top { font-size: 14px; margin-bottom: 5px; }
+.meter-track { height: 9px; border-radius: 5px; }
+.host-foot { font-size: 13.5px; padding-top: 12px; }
+
+.chat-inner { max-width: 920px; font-size: 15.5px; }
+.chat-box textarea { font-size: 15px; }
+.logrow { font-size: 13.5px; padding: 8px 46px 8px 16px; }
+.lr-time, .lr-text { font-size: 13.5px; }
+.pm-head { padding: 16px 22px; }
+.pm-head h3 { font-size: 18px; }
+.pm-tab { font-size: 14px; padding: 11px 14px; }
+.pm-body { padding: 22px; }
+.pm-query { font-size: 13.5px; padding: 14px 16px; }
