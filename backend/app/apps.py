@@ -10,6 +10,7 @@ web/logos/<id>.svg.
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from urllib.parse import urlencode, urlsplit
 
 from . import grafana, openappsec, snort, store, wazuh
@@ -61,7 +62,7 @@ def trend(title, buckets, step_ms: int, name="Alerts") -> dict:
             if 0 <= index < len(values):
                 values[index] = b["doc_count"]
     return {"type": "lines", "title": title, "unit": "", "wide": True, "fill": True, "start": buckets[0]["key"] if buckets else 0, "step": step_ms,
-            "series": [{"name": name, "v": values}] if values else [], "note": ""}
+            "zoom": True, "series": [{"name": name, "v": values}] if values else [], "note": ""}
 
 
 def select(name, label, value, options) -> dict:
@@ -90,9 +91,8 @@ def badge(text, tone="") -> dict:
 
 
 
-HOURS = (("1", "Last hour"), ("6", "Last 6 hours"), ("24", "Last 24 hours"), ("168", "Last 7 days"))
-STEP = {"1": "5m", "6": "15m", "24": "1h", "168": "6h"}
-STEP_MS = {"1": 300_000, "6": 900_000, "24": 3_600_000, "168": 21_600_000}
+PERIODS = (("1", "Last hour", 3600), ("6", "Last 6 hours", 21600), ("24", "Last 24 hours", 86400), ("168", "Last 7 days", 604800))
+STEPS = (60, 120, 300, 600, 900, 1800, 3600, 10800, 21600, 43200, 86400)
 LEVELS = (("", "All levels"), ("7", "Level 7 +"), ("10", "Level 10 +"), ("13", "Level 13 +"))
 STATE_TONE = {"active": "ok", "disconnected": "critical", "never_connected": "low", "pending": "medium"}
 RESULT_TONE = {"failed": "critical", "passed": "ok", "not applicable": "low"}
@@ -107,8 +107,49 @@ def level_tone(level) -> str:
     return "critical" if level >= 13 else "high" if level >= 10 else "medium" if level >= 7 else "low"
 
 
-def _hours(q: dict) -> str:
-    return q.get("hours") if q.get("hours") in STEP else "24"
+def iso(seconds: int) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(seconds)) + ".000Z"
+
+
+def _when(value) -> int | None:
+    """A time from the timeline control (2026-10-21T09:00:00.000Z) -> epoch seconds."""
+    try:
+        return int(datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp())
+    except (TypeError, ValueError):
+        return None
+
+
+def window(q: dict, presets=PERIODS, default: str = "24", name: str = "hours", longest: int = 30 * 86400) -> dict:
+    """The time span a page shows: a preset period, or the exact start-end a Timeline link carried here.
+
+    Every page in every application reads its time this way, so the same range carries from page to page.
+    """
+    now = int(time.time())
+    start, end = _when(q.get("start")), _when(q.get("end"))
+    seconds = {key: s for key, _, s in presets}
+    custom = start is not None and end is not None and start < end and start < now
+    if custom:
+        end = min(end, now)
+        start = min(max(start, end - longest), end - 60)
+        chosen = "custom"
+    else:
+        chosen = q.get(name) if q.get(name) in seconds else default
+        end, start = now, now - seconds[chosen]
+    span = end - start
+    step = next((s for s in STEPS if span / s <= 120), STEPS[-1])
+    return {"start": start, "end": end, "span": span, "step": step, "custom": custom, "key": chosen,
+            "back_hours": max(1, -(-(now - start) // 3600)),
+            "keep": {"start": iso(start), "end": iso(end), name: ""} if custom else {name: "" if chosen == default else chosen, "start": "", "end": ""},
+            "es": {"range": {"timestamp": {"gte": iso(start), "lt": iso(end)}}},
+            "histogram": {"field": "timestamp", "fixed_interval": f"{step}s", "min_doc_count": 0,
+                          "extended_bounds": {"min": start // step * step * 1000, "max": (end - 1) * 1000}},
+            "control": select(name, "Period", chosen, [(key, label) for key, label, _ in presets] + ([("custom", "From the timeline")] if custom else []))}
+
+
+def in_window(events: list[dict], w: dict) -> list[dict]:
+    """Events (with an 'ns' time) inside the window."""
+    lo, hi = w["start"] * 10**9, w["end"] * 10**9
+    return [e for e in events if lo <= e["ns"] < hi]
 
 
 def _agents(client) -> list[dict]:
@@ -167,12 +208,12 @@ FIM_COLUMNS = (("time", "Time", "time"), ("agent", "Agent", "text"), ("path", "F
 def _alert_page(ctx, *, title, about, groups=None, row=_alert_row, columns=ALERT_COLUMNS, source=ALERT_SOURCE, empty="", start_level="") -> dict:
     """Any page that is 'the alerts of one Wazuh module': volume over time, top rules and agents, latest alerts."""
     q, here = ctx["q"], ctx["here"]
-    hours = _hours(q)
+    w = window(q)
     agent, rule = store.text(q.get("agent"), 120), store.text(q.get("rule"), 20)
     level = q.get("level") if q.get("level") in ("0", "7", "10", "13") else start_level
     words = store.text(q.get("text"), 200).replace("*", " ").replace("?", " ").strip()
-    keep = {"agent": agent, "hours": "" if hours == "24" else hours, "level": "" if level == start_level else level, "rule": rule, "text": words}
-    filters = [{"range": {"timestamp": {"gte": f"now-{hours}h"}}}]
+    keep = {"agent": agent, **w["keep"], "level": "" if level == start_level else level, "rule": rule, "text": words}
+    filters = [w["es"]]
     filters += [{"term": {"agent.name": agent}}] if agent else []
     filters += [{"term": {"rule.id": rule}}] if rule else []
     filters += [{"terms": {"rule.groups": list(groups)}}] if groups else []
@@ -187,7 +228,7 @@ def _alert_page(ctx, *, title, about, groups=None, row=_alert_row, columns=ALERT
         data = client.search({
             "size": 60, "sort": [{"timestamp": "desc"}], "track_total_hits": True, "_source": source,
             "query": {"bool": {"filter": filters, "must": must}},
-            "aggs": {"time": {"date_histogram": {"field": "timestamp", "fixed_interval": STEP[hours], "min_doc_count": 0}},
+            "aggs": {"time": {"date_histogram": w["histogram"]},
                      "rules": {"terms": {"field": "rule.id", "size": 8}, "aggs": {"name": {"terms": {"field": "rule.description", "size": 1}}}},
                      "agents": {"terms": {"field": "agent.name", "size": 8}},
                      "rule_count": {"cardinality": {"field": "rule.id"}}, "top": {"max": {"field": "rule.level"}}}})
@@ -198,13 +239,13 @@ def _alert_page(ctx, *, title, about, groups=None, row=_alert_row, columns=ALERT
     rows = [row(hit.get("_source", {})) for hit in data.get("hits", {}).get("hits", [])]
     return {
         "title": title, "subtitle": about,
-        "filters": [agent_filter, select("hours", "Period", hours, HOURS), select("level", "Level", level, levels),
+        "filters": [agent_filter, w["control"], select("level", "Level", level, levels),
                     search_box("text", "Search description or log", words), search_box("rule", "Rule ID", rule, 110)],
         "tiles": [tile("Alerts", total), tile("Agents affected", len(_buckets(data, "agents"))),
                   tile("Rules triggered", int((aggs.get("rule_count") or {}).get("value") or 0)),
                   tile("Highest level", top, level_tone(top) if total else "")],
         "blocks": [
-            trend("Alerts over time", _buckets(data, "time"), STEP_MS[hours]),
+            trend("Alerts over time", _buckets(data, "time"), w["step"] * 1000),
             bars("Top rules", [{"label": f"{b['key']} · {((b.get('name') or {}).get('buckets') or [{'key': ''}])[0]['key']}", "value": b["doc_count"],
                                "href": link(here, keep, rule=b["key"])} for b in _buckets(data, "rules")]),
             bars("By agent", [{"label": b["key"], "value": b["doc_count"], "href": link(here, keep, agent=b["key"])} for b in _buckets(data, "agents")]),
@@ -215,15 +256,15 @@ def _alert_page(ctx, *, title, about, groups=None, row=_alert_row, columns=ALERT
 
 def wz_overview(ctx) -> dict:
     q, here = ctx["q"], ctx["here"]
-    hours = _hours(q)
+    w = window(q)
     agent = store.text(q.get("agent"), 120)
-    filters = [{"range": {"timestamp": {"gte": f"now-{hours}h"}}}] + ([{"term": {"agent.name": agent}}] if agent else [])
+    filters = [w["es"]] + ([{"term": {"agent.name": agent}}] if agent else [])
     client = wazuh._Client(ctx["cfg"])
     try:
         agent_filter = _agent_select(client, agent)
         agents = _agents(client)
         data = client.search({"size": 0, "track_total_hits": True, "query": {"bool": {"filter": filters}}, "aggs": {
-            "time": {"date_histogram": {"field": "timestamp", "fixed_interval": STEP[hours], "min_doc_count": 0}},
+            "time": {"date_histogram": w["histogram"]},
             "levels": {"range": {"field": "rule.level", "ranges": [{"key": "Low (0-6)", "to": 7}, {"key": "Medium (7-9)", "from": 7, "to": 10},
                                                                    {"key": "High (10-12)", "from": 10, "to": 13}, {"key": "Critical (13+)", "from": 13}]}},
             "rules": {"terms": {"field": "rule.id", "size": 10}, "aggs": {"name": {"terms": {"field": "rule.description", "size": 1}},
@@ -237,19 +278,19 @@ def wz_overview(ctx) -> dict:
     enrolled = sum(1 for a in agents if a.get("id") != "000")
     tones = {"Low (0-6)": "low", "Medium (7-9)": "medium", "High (10-12)": "high", "Critical (13+)": "critical"}
     alerts = "#/app/wazuh/discover"
-    period = {"hours": "" if hours == "24" else hours, "agent": agent}
+    period = {**w["keep"], "agent": agent}
     return {
         "title": "Wazuh overview", "subtitle": "What Wazuh has detected across your enrolled machines.",
-        "filters": [agent_filter, select("hours", "Period", hours, HOURS)],
+        "filters": [agent_filter, w["control"]],
         "tiles": [tile("Agents reporting", f"{active} / {enrolled}" if agents else "—", "ok" if agents and active == enrolled else "high" if agents else "",
                        href="#/app/wazuh/agents", meter=active / enrolled if enrolled else None),
                   tile("Alerts", _total(data), href=link(alerts, period)),
                   tile("High (10-12)", levels.get("High (10-12)", 0), "high" if levels.get("High (10-12)") else "", href=link(alerts, period, level="10")),
                   tile("Critical (13+)", levels.get("Critical (13+)", 0), "critical" if levels.get("Critical (13+)") else "", href=link(alerts, period, level="13"))],
         "blocks": [
-            trend("Alerts over time", _buckets(data, "time"), STEP_MS[hours]),
+            trend("Alerts over time", _buckets(data, "time"), w["step"] * 1000),
             segments("Alerts by level", [{"label": k, "value": levels.get(k, 0), "tone": tone} for k, tone in tones.items()]),
-            bars("MITRE ATT&CK tactics", [{"label": b["key"], "value": b["doc_count"], "href": "#/app/wazuh/mitre"} for b in _buckets(data, "tactics")]),
+            bars("MITRE ATT&CK tactics", [{"label": b["key"], "value": b["doc_count"], "href": link("#/app/wazuh/mitre", period)} for b in _buckets(data, "tactics")]),
             bars("Busiest agents", [{"label": b["key"], "value": b["doc_count"], "href": link(here, period, agent=b["key"])} for b in _buckets(data, "agents")]),
             bars("Top source IPs", [{"label": b["key"], "value": b["doc_count"], "href": link(alerts, period, text=b["key"])} for b in _buckets(data, "ips")]),
             table("Top rules", (("rule", "Rule", "mono"), ("description", "Description", "wrap"), ("level", "Level", "badge"), ("alerts", "Alerts", "num")), [
@@ -398,8 +439,8 @@ def wz_vulnerabilities(ctx) -> dict:
 
 def wz_mitre(ctx) -> dict:
     q, here = ctx["q"], ctx["here"]
-    hours, agent = _hours(q), store.text(q.get("agent"), 120)
-    filters = [{"range": {"timestamp": {"gte": f"now-{hours}h"}}}, {"exists": {"field": "rule.mitre.id"}}] + ([{"term": {"agent.name": agent}}] if agent else [])
+    w, agent = window(q), store.text(q.get("agent"), 120)
+    filters = [w["es"], {"exists": {"field": "rule.mitre.id"}}] + ([{"term": {"agent.name": agent}}] if agent else [])
     client = wazuh._Client(ctx["cfg"])
     try:
         agent_filter = _agent_select(client, agent)
@@ -410,11 +451,11 @@ def wz_mitre(ctx) -> dict:
                 "agents": {"cardinality": {"field": "agent.name"}}}}}})
     finally:
         client.close()
-    period = {"hours": "" if hours == "24" else hours, "agent": agent}
+    period = {**w["keep"], "agent": agent}
     first = lambda b, name: ((b.get(name) or {}).get("buckets") or [{"key": ""}])[0]["key"]
     return {
         "title": "MITRE ATT&CK", "subtitle": "Wazuh alerts mapped to the attacker tactics and techniques they indicate.",
-        "filters": [agent_filter, select("hours", "Period", hours, HOURS)],
+        "filters": [agent_filter, w["control"]],
         "tiles": [tile("Mapped alerts", _total(data)), tile("Tactics seen", len(_buckets(data, "tactics"))), tile("Techniques seen", len(_buckets(data, "techniques")))],
         "blocks": [
             bars("Tactics", [{"label": b["key"], "value": b["doc_count"]} for b in _buckets(data, "tactics")]),
@@ -431,8 +472,8 @@ def _compliance(standard: str):
 
     def page(ctx) -> dict:
         q, here = ctx["q"], ctx["here"]
-        hours, agent = _hours(q), store.text(q.get("agent"), 120)
-        filters = [{"range": {"timestamp": {"gte": f"now-{hours}h"}}}, {"exists": {"field": field}}] + ([{"term": {"agent.name": agent}}] if agent else [])
+        w, agent = window(q), store.text(q.get("agent"), 120)
+        filters = [w["es"], {"exists": {"field": field}}] + ([{"term": {"agent.name": agent}}] if agent else [])
         client = wazuh._Client(ctx["cfg"])
         try:
             agent_filter = _agent_select(client, agent)
@@ -443,11 +484,11 @@ def _compliance(standard: str):
                     "agents": {"cardinality": {"field": "agent.name"}}}}}})
         finally:
             client.close()
-        period = {"hours": "" if hours == "24" else hours, "agent": agent}
+        period = {**w["keep"], "agent": agent}
         reqs = _buckets(data, "requirements")
         return {
             "title": name, "subtitle": f"Wazuh alerts that relate to {name} requirements. Alerts show activity to review, not a pass or fail.",
-            "filters": [agent_filter, select("hours", "Period", hours, HOURS)],
+            "filters": [agent_filter, w["control"]],
             "tiles": [tile("Related alerts", _total(data)), tile("Requirements touched", len(reqs)), tile("Agents involved", len(_buckets(data, "agents")))],
             "blocks": [
                 bars("Requirements with the most alerts", [{"label": b["key"], "value": b["doc_count"]} for b in reqs[:8]]),
@@ -693,15 +734,15 @@ OA_PROXY_NOTE = "A private address (172.x, 10.x, 192.168.x) is a proxy or contai
 def _oa(ctx) -> dict:
     """What every open-appsec page starts from: the period's judged requests, the chosen agent host and the filters to show."""
     cfg, q = ctx["cfg"], ctx["q"]
-    hours = _hours(q)
-    everything = openappsec.all_requests(cfg, int(hours), cfg.get("_inventory"))
+    w = window(q)
+    everything = in_window(openappsec.all_requests(cfg, min(720, w["back_hours"]), cfg.get("_inventory")), w)
     hosts = sorted({e["host"] for e in everything if e["host"]} | ({q["host"]} if q.get("host") else set()))
     host = store.text(q.get("host"), 120)
     events = openappsec.pick(everything, host=host)
-    return {"cfg": cfg, "q": q, "hours": int(hours), "period": hours, "host": host, "events": events,
-            "keep": {"host": host, "hours": "" if hours == "24" else hours},
+    return {"cfg": cfg, "q": q, "w": w, "hours": w["back_hours"], "host": host, "events": events,
+            "keep": {"host": host, **w["keep"]},
             "capped": "",
-            "filters": [select("host", "Agent", host, [("", "All agents")] + [(h, h) for h in hosts]), select("hours", "Period", hours, HOURS)]}
+            "filters": [select("host", "Agent", host, [("", "All agents")] + [(h, h) for h in hosts]), w["control"]]}
 
 
 def _oa_link(o: dict, page="events", **change) -> str:
@@ -717,8 +758,8 @@ def oa_home(ctx) -> dict:
     events, total = o["events"], len(o["events"])
     split = _oa_split(events)
     severity = dict(openappsec.tally(events, "severity"))
-    step = STEP_MS[o["period"]] // 1000
-    start, lines = openappsec.over_time(events, o["hours"], step)
+    step = o["w"]["step"]
+    start, lines = openappsec.over_time(events, o["w"]["start"], o["w"]["end"], step)
     return {
         "title": "open-appsec overview", "subtitle": " ".join(filter(None, ["What your web application firewall judged: requests it blocked, and requests it only flagged.", o["capped"]])),
         "filters": o["filters"],
@@ -728,7 +769,7 @@ def oa_home(ctx) -> dict:
                   tile("Detected, not blocked", split["Detect"], "high" if split["Detect"] else "", href=_oa_link(o, action="Detect")),
                   tile("Critical", severity.get("Critical", 0), "critical" if severity.get("Critical") else "", href=_oa_link(o, severity="Critical"))],
         "blocks": [
-            {"type": "lines", "title": "Requests judged over time", "unit": "", "wide": True, "start": start * 1000, "step": step * 1000, "note": "",
+            {"type": "lines", "title": "Requests judged over time", "unit": "", "wide": True, "start": start * 1000, "step": step * 1000, "note": "", "zoom": True,
              "series": [{"name": "Blocked", "v": lines["Prevent"]}, {"name": "Detected, not blocked", "v": lines["Detect"]}] if total else []},
             segments("By severity", [{"label": s, "value": severity.get(s, 0), "tone": OA_SEVERITY[s]} for s in openappsec.SEVERITIES[:4]]),
             bars("Attack types", [{"label": name, "value": c["total"], "href": _oa_link(o, text=name)} for name, c in list(openappsec.attack_types(events).items())[:8]]),
@@ -846,7 +887,7 @@ def oa_assets(ctx) -> dict:
                      "total": (c["Prevent"] + c["Detect"]) if c else 0, "last": stamp(c["last"]) if c else None, "_href": _oa_link(o, text=name) if c else ""})
     rows.sort(key=lambda r: r["total"], reverse=True)
     try:
-        gateway = openappsec.gateway_traffic(o["cfg"], o["hours"])
+        gateway = openappsec.gateway_traffic(o["cfg"], o["hours"], end=o["w"]["end"] if o["w"]["custom"] else None, seconds=o["w"]["span"])
     except grafana.GrafanaError:
         gateway = {}
     behind: dict[str, list[str]] = {}
@@ -923,20 +964,19 @@ def oa_agents(ctx) -> dict:
 
 
 
-SN_PERIODS = (("1", "Last hour"), ("6", "Last 6 hours"), ("24", "Last 24 hours"))
-SN_STEP = {"1": 120, "6": 600, "24": 1800}
+SN_PERIODS = (("1", "Last hour", 3600), ("6", "Last 6 hours", 21600), ("24", "Last 24 hours", 86400))
 SN_TONE = {"1": "critical", "2": "high", "3": "medium", "4": "low"}
 SN_NAME = {"1": "Priority 1 (high)", "2": "Priority 2 (medium)", "3": "Priority 3 (low)", "4": "Priority 4"}
 
 
 def _sn(ctx) -> dict:
     cfg, q = ctx["cfg"], ctx["q"]
-    hours = q.get("hours") if q.get("hours") in SN_STEP else "1"
-    minutes = int(hours) * 60
+    w = window(q, SN_PERIODS, "1", longest=86400)
     sensors = [labels["host"] for labels, _ in snort.counts(cfg, ("host",), 1440, keep=600) if labels.get("host")]
     host = q.get("host") if q.get("host") in sensors else ""
-    return {"cfg": cfg, "q": q, "hours": hours, "minutes": minutes, "host": host, "sensors": sensors, "keep": {"host": host, "hours": "" if hours == "1" else hours},
-            "filters": [select("host", "Sensor", host, [("", "All sensors")] + [(h, h) for h in sorted(sensors)]), select("hours", "Period", hours, SN_PERIODS)]}
+    return {"cfg": cfg, "q": q, "w": w, "minutes": max(1, w["span"] // 60), "end": w["end"] if w["custom"] else None, "host": host, "sensors": sensors,
+            "keep": {"host": host, **w["keep"]},
+            "filters": [select("host", "Sensor", host, [("", "All sensors")] + [(h, h) for h in sorted(sensors)]), w["control"]]}
 
 
 def _sn_link(o: dict, page="alerts", **change) -> str:
@@ -945,15 +985,15 @@ def _sn_link(o: dict, page="alerts", **change) -> str:
 
 def sn_home(ctx) -> dict:
     o = _sn(ctx)
-    cfg, minutes, host = o["cfg"], o["minutes"], o["host"]
-    step = SN_STEP[o["hours"]]
+    cfg, minutes, host, end = o["cfg"], o["minutes"], o["host"], o["end"]
+    step = o["w"]["step"]
     found = snort.gather({
-        "prio": lambda: snort.counts(cfg, ("prio",), minutes, host=host),
-        "time": lambda: snort.over_time(cfg, minutes, step, host=host),
-        "sigs": lambda: snort.counts(cfg, ("sig", "msg", "prio"), minutes, 8, host=host),
-        "src": lambda: snort.counts(cfg, ("src",), minutes, 8, host=host),
-        "dst": lambda: snort.counts(cfg, ("dst",), minutes, 8, host=host),
-        "proto": lambda: snort.counts(cfg, ("proto",), minutes, host=host)})
+        "prio": lambda: snort.counts(cfg, ("prio",), minutes, end=end, host=host),
+        "time": lambda: snort.over_time(cfg, minutes, step, end=end, host=host),
+        "sigs": lambda: snort.counts(cfg, ("sig", "msg", "prio"), minutes, 8, end=end, host=host),
+        "src": lambda: snort.counts(cfg, ("src",), minutes, 8, end=end, host=host),
+        "dst": lambda: snort.counts(cfg, ("dst",), minutes, 8, end=end, host=host),
+        "proto": lambda: snort.counts(cfg, ("proto",), minutes, end=end, host=host)})
     prio = {labels["prio"]: n for labels, n in found["prio"]}
     total = sum(prio.values())
     start, lines = found["time"]
@@ -965,7 +1005,7 @@ def sn_home(ctx) -> dict:
                   tile("Priority 2", prio.get("2", 0), "high" if prio.get("2") else "", href=_sn_link(o, priority="2")),
                   tile("Sensors reporting", len(o["sensors"]), "ok" if o["sensors"] else "", href="#/app/snort/sensors")],
         "blocks": [
-            {"type": "lines", "title": "Alerts over time", "unit": "", "wide": True, "start": start * 1000, "step": step * 1000, "note": "",
+            {"type": "lines", "title": "Alerts over time", "unit": "", "wide": True, "start": start * 1000, "step": step * 1000, "note": "", "zoom": True,
              "series": [{"name": SN_NAME.get(p, f"Priority {p}"), "v": lines[p]} for p in sorted(lines)]},
             segments("By priority", [{"label": SN_NAME.get(p, p), "value": prio.get(p, 0), "tone": SN_TONE[p]} for p in ("1", "2", "3", "4") if p != "4" or prio.get(p)]),
             bars("Top signatures", [{"label": l["msg"], "value": n, "tone": SN_TONE.get(l["prio"], "") if l["prio"] in ("1", "2") else "", "href": _sn_link(o, text=l["msg"])} for l, n in found["sigs"]]),
@@ -981,8 +1021,8 @@ def sn_alerts(ctx) -> dict:
     priority = q.get("priority") if q.get("priority") in snort.PRIORITIES else ""
     words = store.text(q.get("text"), 120)
     found = snort.gather({
-        "prio": lambda: snort.counts(o["cfg"], ("prio",), o["minutes"], host=o["host"], priority=priority, text=words),
-        "latest": lambda: snort.latest(o["cfg"], o["minutes"], 150, host=o["host"], priority=priority, text=words)})
+        "prio": lambda: snort.counts(o["cfg"], ("prio",), o["minutes"], end=o["end"], host=o["host"], priority=priority, text=words),
+        "latest": lambda: snort.latest(o["cfg"], o["minutes"], 150, end=o["end"], host=o["host"], priority=priority, text=words)})
     total = sum(n for _, n in found["prio"])
     rows = [{"time": stamp(a["time"]), "priority": badge(a["priority"], SN_TONE.get(a["priority"], "")), "message": a["message"], "kind": a["kind"], "protocol": a["protocol"],
              "source": a["source"] + (f":{a['source_port']}" if a["source_port"] else ""), "target": a["target"] + (f":{a['target_port']}" if a["target_port"] else ""),
@@ -1000,7 +1040,7 @@ def sn_alerts(ctx) -> dict:
 
 def sn_signatures(ctx) -> dict:
     o = _sn(ctx)
-    found = snort.counts(o["cfg"], ("sig", "msg", "kind", "prio"), o["minutes"], 100, host=o["host"])
+    found = snort.counts(o["cfg"], ("sig", "msg", "kind", "prio"), o["minutes"], 100, end=o["end"], host=o["host"])
     return {
         "title": "Signatures", "subtitle": "Which detection rules fired, and how often. A noisy low-priority rule is usually routine traffic.", "filters": o["filters"],
         "tiles": [tile("Signatures seen", len(found)), tile("Priority 1 signatures", sum(1 for l, _ in found if l["prio"] == "1"), "critical" if any(l["prio"] == "1" for l, _ in found) else "")],
@@ -1013,8 +1053,8 @@ def _sn_addresses(field: str, title: str, about: str):
     def page(ctx) -> dict:
         o = _sn(ctx)
         found = snort.gather({
-            "all": lambda: snort.counts(o["cfg"], (field,), o["minutes"], 100, host=o["host"]),
-            "serious": lambda: snort.counts(o["cfg"], (field,), o["minutes"], 100, host=o["host"], priority="1")})
+            "all": lambda: snort.counts(o["cfg"], (field,), o["minutes"], 100, end=o["end"], host=o["host"]),
+            "serious": lambda: snort.counts(o["cfg"], (field,), o["minutes"], 100, end=o["end"], host=o["host"], priority="1")})
         serious = {l[field]: n for l, n in found["serious"]}
         rows = [{"address": l[field], "kind": badge("internal", "low") if l[field].startswith(("10.", "172.16.", "192.168.", "239.", "224.")) else badge("external", "info"),
                  "serious": serious.get(l[field], 0), "alerts": n, "_href": _sn_link(o, text=l[field])} for l, n in found["all"]]
@@ -1287,7 +1327,7 @@ def _panel_blocks(panel: dict, data: dict, start: int, step: int) -> list[dict]:
                     slots[index] = v
             lines.append({"name": s["name"], "v": slots})
         hidden = len(ranked) - len(lines)
-        return [{"type": "lines", "title": title, "unit": unit, "wide": wide, "start": start * 1000, "step": step * 1000, "series": lines,
+        return [{"type": "lines", "title": title, "unit": unit, "wide": wide, "start": start * 1000, "step": step * 1000, "series": lines, "zoom": True,
                  "note": " · ".join(filter(None, [note, f"Showing the {MAX_SERIES} largest of {len(ranked)} series." if hidden > 0 else ""]))}]
     return []
 
@@ -1324,10 +1364,10 @@ def gf_dashboard(ctx) -> dict:
         raise KeyError(uid)
     dash = (grafana._get(cfg, f"/api/dashboards/uid/{uid}") or {}).get("dashboard") or {}
     default = str((dash.get("time") or {}).get("from", "")).replace("now-", "")
-    chosen = next((r for r in RANGES if r[0] == q.get("range")), None) or next((r for r in RANGES if r[0] == default), RANGES[2])
-    seconds = chosen[2]
+    w = window(q, RANGES, default if any(r[0] == default for r in RANGES) else RANGES[2][0], name="range")
+    seconds = w["span"]
     step = max(15, -(-seconds // CHART_POINTS))
-    end = int(time.time()) // step * step
+    end = -(-w["end"] // step) * step
     start = end - step * CHART_POINTS
     values, filters = _variables(cfg, dash, q)
     values.update({"__interval": f"{step}s", "__rate_interval": f"{max(step + 15, 60)}s", "__range": f"{seconds}s", "__range_s": seconds,
@@ -1358,7 +1398,7 @@ def gf_dashboard(ctx) -> dict:
         "subtitle": " · ".join(filter(None, [dash.get("description") or "Drawn here from your Grafana dashboard, with live data.",
                                               f"{skipped} more panels are in Grafana" if skipped else ""])),
         "filters": filters + ([select("section", "Section", str(index), [(str(i), s[0]) for i, s in enumerate(sections)])] if len(sections) > 1 else [])
-        + [select("range", "Period", chosen[0], [(r[0], r[1]) for r in RANGES])],
+        + [w["control"]],
         "blocks": blocks or [table("Panels", (("title", "Panel", "text"),), [], empty="This dashboard has no panels CERBERUS can draw.")],
     }
 

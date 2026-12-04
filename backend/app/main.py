@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import accounts, ai, alerting, apps, auth, dashboard, demo, detections, grafana, insights, intel, incident_ops, openappsec, patches, predict, remote, reports, response, triage, mailer, store, tools, watch, wazuh
+from . import accounts, ai, alerting, apps, auth, dashboard, demo, detections, grafana, insights, intel, incident_ops, openappsec, patches, predict, remote, reports, response, timeline, triage, mailer, store, tools, watch, wazuh
 from .db import DATA_DIR, ROOT, audit, db, get_integration, get_setting, init_db, now, set_integration, set_setting
 from .secrets_store import decrypt, encrypt
 
@@ -511,6 +511,13 @@ class ReportSettingsBody(BaseModel):
 
 class ReportRunBody(BaseModel):
     days: int = Field(default=7, ge=1, le=31)
+
+
+@app.get("/api/v1/timeline")
+def timeline_view(request: Request, user=User):
+    """Everything every connected source saw in one time window: volume per source over time and the events behind it."""
+    with db() as conn:
+        return timeline.build(conn, {k: str(v)[:200] for k, v in request.query_params.items()})
 
 
 @app.get("/api/v1/insights/{name}")

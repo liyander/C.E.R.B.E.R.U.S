@@ -5,6 +5,7 @@ nothing in this registry executes a response action - the model can only
 queue a proposal for a human Enforcer.
 """
 import json
+import time
 from datetime import datetime, timedelta, timezone
 
 from . import accounts, grafana, mailer, openappsec, snort, store, wazuh
@@ -23,6 +24,13 @@ def _fn(name: str, description: str, properties: dict, required: list[str] | Non
     }}
 
 
+TIME_ARGS = {
+    "start": {"type": "string", "description": "Start of an exact time window in the user's local time, YYYY-MM-DD HH:MM "
+                                               "(e.g. 2026-10-21 14:00). Use it for any question about a specific time, day or range; it replaces hours."},
+    "end": {"type": "string", "description": "End of that window, same format. Leave empty to mean now."},
+}
+
+
 BASE_TOOLS = [
     _fn("search_events", "Search normalised security events (newest first). All filters optional.", {
         "query": {"type": "string", "description": "Text to find in title, message, rule, username, IP or asset"},
@@ -32,6 +40,7 @@ BASE_TOOLS = [
         "min_severity": {"type": "integer", "description": "1-10"},
         "hours": {"type": "integer", "description": "Look-back window in hours (default 24, max 720)"},
         "limit": {"type": "integer", "description": "Max rows (default 25, max 50)"},
+        **TIME_ARGS,
     }),
     _fn("list_incidents", "List correlated incidents.", {
         "status": {"type": "string", "enum": ["active", *store.INCIDENT_STATUSES]},
@@ -63,8 +72,11 @@ GRAFANA_TOOLS = [
         "high. Use this for every WHEN / since when / how long question about load, CPU, memory, disk or response "
         "time, and to find the time window before asking why something happened.", {
             "metric": {"type": "string", "enum": ["load", "cpu", "memory", "disk", "response_time"]},
-            "host": {"type": "string", "description": "Part of the instance name or IP, e.g. 172.16.3.100. Leave empty for all hosts."},
+            "host": {"type": "string", "description": "The server's name (e.g. sietlms) or its IP. Leave empty for all hosts."},
             "hours": {"type": "integer", "description": "Look-back window in hours (default 24, max 168)"},
+            "threshold": {"type": "number", "description": "What counts as high, in the metric's unit: e.g. 80 for 'when did RAM go above 80 percent'. "
+                                                         "Defaults: cpu 80, memory 85, disk 90 (%), load = CPU cores, response_time 1 s."},
+            **TIME_ARGS,
         }, ["metric"])),
     ("prometheus_uid", _fn(
         "query_prometheus",
@@ -72,11 +84,13 @@ GRAFANA_TOOLS = [
         "trends or metrics that get_server_health does not cover.", {
             "promql": {"type": "string"},
             "minutes": {"type": "integer", "description": "Look-back window (default 60, max 1440)"},
+            **TIME_ARGS,
         }, ["promql"])),
     ("loki_uid", _fn("query_loki", "Run a LogQL query through Grafana; returns recent log lines.", {
         "logql": {"type": "string"},
         "minutes": {"type": "integer"},
         "limit": {"type": "integer", "description": "Max lines (default 30, max 50)"},
+        **TIME_ARGS,
     }, ["logql"])),
 ]
 
@@ -87,6 +101,7 @@ WAZUH_TOOLS = [
         "Wazuh seeing', 'who is attacking us', 'which machine has the most alerts'.", {
             "hours": {"type": "integer", "description": "Look-back window in hours (default 24, max 720)"},
             "agent": {"type": "string", "description": "Limit to one Wazuh agent name"},
+            **TIME_ARGS,
         }),
     _fn("wazuh_agents",
         "Every machine enrolled in Wazuh: name, id, IP, operating system, whether it is active or disconnected and "
@@ -112,6 +127,7 @@ WAZUH_TOOLS = [
             "min_level": {"type": "integer", "description": "Wazuh level 0-15"},
             "hours": {"type": "integer", "description": "Look-back window in hours (default 24)"},
             "limit": {"type": "integer", "description": "Max alerts (default 20, max 30)"},
+            **TIME_ARGS,
         }),
 ]
 
@@ -134,6 +150,7 @@ SNORT_TOOL = _fn(
         "priority": {"type": "string", "enum": ["1", "2", "3"], "description": "Only this Snort priority (1 is the most serious)"},
         "text": {"type": "string", "description": "Only alerts mentioning this text: part of a signature name, or an IP address"},
         "limit": {"type": "integer", "description": "How many individual alerts to return (default 15, max 40)"},
+        **TIME_ARGS,
     })
 
 
@@ -146,6 +163,7 @@ LOGINS_TOOL = _fn(
         "outcome": {"type": "string", "enum": ["success", "failed"], "description": "Accepted logins (default) or failed attempts"},
         "user": {"type": "string", "description": "Only this account"},
         "hours": {"type": "integer", "description": "Look-back window in hours (default 24, max 168)"},
+        **TIME_ARGS,
     })
 
 
@@ -158,6 +176,7 @@ OPENAPPSEC_TOOL = _fn(
         "action": {"type": "string", "enum": ["Prevent", "Detect"], "description": "Only blocked (Prevent) or only detected-and-allowed (Detect) requests"},
         "text": {"type": "string", "description": "Only requests mentioning this text: a path, source address, site or attack type"},
         "limit": {"type": "integer", "description": "How many individual requests to return (default 15, max 40)"},
+        **TIME_ARGS,
     })
 
 
@@ -216,6 +235,41 @@ def available_tools(conn) -> list[dict]:
     return BASE_TOOLS + extra + [FORECAST_TOOL]
 
 
+class ToolError(Exception):
+    pass
+
+
+def _moment(value, tz_minutes: int) -> int | None:
+    """'2026-10-21 14:00' in the user's local time (or ISO with Z / an offset) -> epoch seconds."""
+    value = str(value or "").strip().replace("/", "-")
+    if not value:
+        return None
+    try:
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        raise ToolError(f"'{value[:40]}' is not a time I can read; write it as YYYY-MM-DD HH:MM, e.g. 2026-10-21 14:00") from None
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone(timedelta(minutes=tz_minutes)))
+    return int(stamp.timestamp())
+
+
+def window(a: dict, longest_hours: int) -> tuple[int | None, int | None]:
+    """The exact window a tool call asks for, as (start, end) epoch seconds, or (None, None) for its usual look-back."""
+    tz = store.clamp(a.get("_tz"), -720, 840, 0)
+    start, end = _moment(a.get("start"), tz), _moment(a.get("end"), tz)
+    if start is None:
+        if end is not None:
+            raise ToolError("give start as well as end")
+        return None, None
+    now = int(time.time())
+    if start >= now:
+        raise ToolError("start is in the future")
+    end = min(end if end is not None else now, now)
+    if end <= start:
+        raise ToolError("end must be after start")
+    return max(start, end - longest_hours * 3600), end
+
+
 def _patch_status(conn, args, actor):
     from . import patches
     return patches.summary_for_ai(conn, str(args.get("machine") or "")[:80], str(args.get("cve") or "")[:30])
@@ -238,10 +292,13 @@ def _slim(event: dict) -> dict:
 
 
 def _search_events(conn, a, actor):
+    start, end = window(a, 720)
+    stamp = lambda s: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(s))
+    span = {"start": stamp(start), "end": stamp(end)} if start else {"hours": a.get("hours", 24)}
     events = store.query_events(
         conn, q=a.get("query", ""), asset=a.get("asset", ""), source=a.get("source", ""),
         source_ip=a.get("source_ip", ""), min_severity=a.get("min_severity", 1),
-        hours=a.get("hours", 24), limit=store.clamp(a.get("limit"), 1, 50, 25))
+        limit=store.clamp(a.get("limit"), 1, 50, 25), **span)
     return {"count": len(events), "events": [_slim(e) for e in events]}
 
 
@@ -297,7 +354,8 @@ def _propose(conn, a, actor):
 
 
 def _query_prometheus(conn, a, actor):
-    return grafana.query_prometheus(get_integration(conn, "grafana"), a.get("promql", ""), a.get("minutes", 60))
+    start, end = window(a, 24)
+    return grafana.query_prometheus(get_integration(conn, "grafana"), a.get("promql", ""), a.get("minutes", 60), start, end)
 
 
 def _send_report(conn, a, actor):
@@ -323,7 +381,8 @@ def _server_health(conn, a, actor):
 
 
 def _wazuh_summary(conn, a, actor):
-    return wazuh.summary(wazuh.settings(conn), hours=a.get("hours", 24), agent=a.get("agent", ""))
+    start, end = window(a, 720)
+    return wazuh.summary(wazuh.settings(conn), hours=a.get("hours", 24), agent=a.get("agent", ""), start=start, end=end)
 
 
 def _local_times(rows: list[dict], keys: tuple, tz_minutes) -> None:
@@ -339,17 +398,21 @@ def _local_times(rows: list[dict], keys: tuple, tz_minutes) -> None:
 
 
 def _snort_alerts(conn, a, actor):
-    return snort.summary(get_integration(conn, "grafana"), hours=a.get("hours", 1), priority=str(a.get("priority", "")), text=a.get("text", ""), limit=a.get("limit", 15))
+    start, end = window(a, 24)
+    return snort.summary(get_integration(conn, "grafana"), hours=a.get("hours", 1), priority=str(a.get("priority", "")), text=a.get("text", ""),
+                         limit=a.get("limit", 15), start=start, end=end)
 
 
 def _get_logins(conn, a, actor):
+    start, end = window(a, 168)
     return grafana.logins(get_integration(conn, "grafana"), host=a.get("host", ""), outcome=a.get("outcome", "success"), user=a.get("user", ""),
-                          hours=store.clamp(a.get("hours"), 1, 168, 24), tz_minutes=store.clamp(a.get("_tz"), -720, 840, 0))
+                          hours=store.clamp(a.get("hours"), 1, 168, 24), tz_minutes=store.clamp(a.get("_tz"), -720, 840, 0), start=start, end=end)
 
 
 def _openappsec_events(conn, a, actor):
+    start, end = window(a, 720)
     return openappsec.summary(get_integration(conn, "grafana"), hours=a.get("hours", 24), action=a.get("action", ""),
-                              text=a.get("text", ""), limit=a.get("limit", 15), recorded=openappsec.inventory(conn))
+                              text=a.get("text", ""), limit=a.get("limit", 15), recorded=openappsec.inventory(conn), start=start, end=end)
 
 
 def _wazuh_agents(conn, a, actor):
@@ -367,19 +430,27 @@ def _wazuh_sca(conn, a, actor):
 
 
 def _wazuh_search(conn, a, actor):
+    start, end = window(a, 720)
     return wazuh.search_alerts(wazuh.settings(conn), agent=a.get("agent", ""), rule_id=a.get("rule_id", ""),
                                source_ip=a.get("source_ip", ""), text=a.get("text", ""), min_level=a.get("min_level", 1),
-                               hours=a.get("hours", 24), limit=a.get("limit", 20))
+                               hours=a.get("hours", 24), limit=a.get("limit", 20), start=start, end=end)
 
 
 def _metric_history(conn, a, actor):
+    start, end = window(a, 168)
+    threshold = a.get("threshold")
+    try:
+        threshold = float(threshold) if threshold not in (None, "") else None
+    except (TypeError, ValueError):
+        raise ToolError("threshold must be a number, e.g. 80") from None
     return grafana.metric_history(get_integration(conn, "grafana"), str(a.get("metric", "")), str(a.get("host", "")),
-                                  a.get("hours", 24), store.clamp(a.get("_tz"), -720, 840, 0))
+                                  a.get("hours", 24), store.clamp(a.get("_tz"), -720, 840, 0), start=start, end=end, threshold=threshold)
 
 
 def _query_loki(conn, a, actor):
+    start, end = window(a, 24)
     return grafana.query_loki(get_integration(conn, "grafana"), a.get("logql", ""),
-                              a.get("minutes", 60), a.get("limit", 30))
+                              a.get("minutes", 60), a.get("limit", 30), start, end)
 
 
 HANDLERS = {
@@ -403,7 +474,7 @@ def execute(conn, name: str, args, actor: str, tz_minutes: int = 0) -> str:
     else:
         try:
             result = HANDLERS[name](conn, {**args, "_tz": tz_minutes}, actor)
-        except (grafana.GrafanaError, wazuh.WazuhError) as exc:
+        except (grafana.GrafanaError, wazuh.WazuhError, ToolError) as exc:
             result = {"error": str(exc)}
     logged = {k: (v if k != "report" else f"<{len(str(v))} characters>") for k, v in args.items()}
     audit(conn, f"ai (asked by {actor})", "ai.tool_call",

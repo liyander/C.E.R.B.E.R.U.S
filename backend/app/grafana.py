@@ -135,11 +135,56 @@ def _instant(cfg: dict, uid: str, promql: str) -> list[tuple[dict, float]]:
     return out
 
 
+_names_cache: dict[str, tuple[float, dict[str, str]]] = {}
+
+
+def node_names(cfg: dict, uid: str) -> dict[str, str]:
+    """instance -> the machine's own name (node_exporter's nodename, e.g. '172.16.3.100:9100' -> 'sietlms'). Remembered for five minutes."""
+    key = f"{cfg.get('url')}|{uid}"
+    hit = _names_cache.get(key)
+    if hit and time.monotonic() - hit[0] < 300:
+        return hit[1]
+    try:
+        names = {m.get("instance", ""): m.get("nodename", "") for m, _ in _instant(cfg, uid, "node_uname_info") if m.get("instance") and m.get("nodename")}
+    except GrafanaError:
+        names = hit[1] if hit else {}
+    _names_cache[key] = (time.monotonic(), names)
+    return names
+
+
+def _plain(value: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(value).lower())
+
+
+def resolve_host(cfg: dict, uid: str, host: str) -> tuple[str, list[str]]:
+    """A server as the user names it -> (PromQL label selector, the instances it matched).
+
+    People name machines ('sietlms', 'siet-lms'); Prometheus keys series by address ('172.16.3.100:9100').
+    The name is matched against node_exporter's nodename first, then against the instance itself.
+    """
+    host = text(host, 120)
+    if not host:
+        return "", []
+    names = node_names(cfg, uid)
+    wanted = _plain(host)
+    exact = [inst for inst, name in names.items() if _plain(name) == wanted]
+    partial = [inst for inst, name in names.items() if wanted and wanted in _plain(name)]
+    by_address = [inst for inst in names if host in inst]
+    found = exact or partial or by_address
+    if found:
+        pattern = "|".join(re.sub(r"([.\\+*?()\[\]{}|^$])", r"\\\\\1", inst) for inst in found[:10])
+        return f'instance=~"{pattern}"', found[:10]
+    if not re.fullmatch(r"[A-Za-z0-9_.:/-]+", host):
+        raise GrafanaError("host may only contain letters, digits and . : / _ -")
+    return 'instance=~".*{}.*"'.format(host.replace(".", "\\\\.")), []
+
+
 def server_health(cfg: dict) -> dict:
     """One-call overview: scrape targets up/down, per-host resource use, HTTP probe results."""
     uid = text(cfg.get("prometheus_uid"), 80)
     if not uid:
         raise GrafanaError("No Prometheus datasource UID configured")
+    names = node_names(cfg, uid)
     results, errors = {}, []
     for key, promql in HEALTH_QUERIES.items():
         try:
@@ -154,7 +199,7 @@ def server_health(cfg: dict) -> dict:
     for key in ("cpu_pct", "mem_pct", "disk_pct", "load1", "uptime_days", "cpu_cores"):
         for metric, value in results[key]:
             name = metric.get("instance", "unknown")
-            hosts.setdefault(name, {"instance": name})[key] = int(value) if key == "cpu_cores" else round(value, 1)
+            hosts.setdefault(name, {"instance": name, **({"name": names[name]} if names.get(name) else {})})[key] = int(value) if key == "cpu_cores" else round(value, 1)
     probes: dict[str, dict] = {}
     for metric, value in results["probe_up"]:
         name = metric.get("instance", "unknown")
@@ -164,8 +209,9 @@ def server_health(cfg: dict) -> dict:
             probes[metric["instance"]]["response_seconds"] = round(value, 3)
     return {
         "backend": "prometheus",
-        "scrape_targets": [{"instance": m.get("instance", ""), "job": m.get("job", ""), "up": v == 1}
-                           for m, v in results["up"]][:100],
+        "scrape_targets": [{"instance": m.get("instance", ""), "job": m.get("job", ""), "up": v == 1,
+                            **({"name": names[m["instance"]]} if names.get(m.get("instance", "")) else {})} for m, v in results["up"]][:100],
+        "note": "'name' is the machine's own hostname; use it or the instance to ask get_metric_history about one server.",
         "hosts": list(hosts.values())[:100],
         "http_probes": list(probes.values())[:100],
         "query_errors": errors,
@@ -317,24 +363,32 @@ def tz_label(minutes: int) -> str:
     return f"UTC{sign}{abs(minutes) // 60:02d}:{abs(minutes) % 60:02d}"
 
 
-def metric_history(cfg: dict, metric: str, host: str = "", hours: int = 24, tz_minutes: int = 0) -> dict:
-    """How one metric moved over time: timeline, peak, and the periods it was high. Answers "when" questions."""
+def metric_history(cfg: dict, metric: str, host: str = "", hours: int = 24, tz_minutes: int = 0,
+                   start: int | None = None, end: int | None = None, threshold: float | None = None) -> dict:
+    """How one metric moved over time: timeline, peak, and the periods it was high. Answers "when" questions.
+
+    The window is the `hours` before now, or exactly start-end (epoch seconds). `threshold` overrides what counts as high.
+    """
     uid = text(cfg.get("prometheus_uid"), 80)
     if not uid:
         raise GrafanaError("No Prometheus datasource UID configured")
     if metric not in HISTORY_METRICS:
         raise GrafanaError(f"metric must be one of {sorted(HISTORY_METRICS)}")
-    host = text(host, 120)
-    if host and not re.fullmatch(r"[A-Za-z0-9_.:/-]+", host):
-        raise GrafanaError("host may only contain letters, digits and . : / _ -")
-    hours = clamp(hours, 1, 168, 24)
-    sel = 'instance=~".*{}.*"'.format(host.replace(".", "\\\\.")) if host else ""
+    sel, matched = resolve_host(cfg, uid, host) if metric != "response_time" else (
+        'instance=~".*{}.*"'.format(re.sub(r"[^A-Za-z0-9_.:/-]", "", text(host, 120)).replace(".", "\\\\.")) if host else "", [])
+    if start is None or end is None:
+        hours = clamp(hours, 1, 168, 24)
+        end = int(time.time())
+        start = end - hours * 3600
+    hours = max(1, round((end - start) / 3600))
+    names = node_names(cfg, uid)
     template, unit, fixed = HISTORY_METRICS[metric]
+    if threshold is not None:
+        fixed = float(threshold)
     promql = template.format(sel=sel, and_sel=("," + sel) if sel else "")
-    end = int(time.time())
-    step = max(60, hours * 3600 // 120)
+    step = max(60, (end - start) // 120)
     data = _get(cfg, f"/api/datasources/proxy/uid/{uid}/api/v1/query_range",
-                {"query": promql, "start": end - hours * 3600, "end": end, "step": step})
+                {"query": promql, "start": start, "end": end, "step": step})
     cores = {}
     if metric == "load":
         try:
@@ -343,7 +397,7 @@ def metric_history(cfg: dict, metric: str, host: str = "", hours: int = 24, tz_m
         except GrafanaError:
             cores = {}
     offset = tz_minutes * 60
-    fmt = "%d %b %H:%M" if hours > 20 else "%H:%M"
+    fmt = "%d %b %H:%M" if hours > 20 or time.gmtime(start + offset).tm_yday != time.gmtime(int(time.time()) + offset).tm_yday else "%H:%M"
     local = lambda ts: datetime.fromtimestamp(ts + offset, tz=timezone.utc).strftime(fmt)
     series = []
     for item in (data.get("data", {}).get("result") or [])[:6]:
@@ -368,7 +422,7 @@ def metric_history(cfg: dict, metric: str, host: str = "", hours: int = 24, tz_m
         timeline = [{"time": local(points[i][0]), "avg": round(sum(v for _, v in points[i:i + chunk]) / len(points[i:i + chunk]), 2),
                      "max": round(max(v for _, v in points[i:i + chunk]), 2)} for i in range(0, len(points), chunk)]
         series.append({
-            "instance": instance, **({"cpu_cores": int(cores[instance])} if instance in cores else {}),
+            "instance": instance, **({"name": names[instance]} if names.get(instance) else {}), **({"cpu_cores": int(cores[instance])} if instance in cores else {}),
             "latest": round(values[-1], 2), "min": round(min(values), 2), "avg": round(sum(values) / len(values), 2),
             "peak": {"value": round(peak, 2), "time": local(peak_ts)},
             "high_threshold": round(threshold, 2),
@@ -381,20 +435,30 @@ def metric_history(cfg: dict, metric: str, host: str = "", hours: int = 24, tz_m
             "still_high_now": bool(periods) and periods[-1]["end"] == points[-1][0],
             "timeline": timeline,
         })
-    return {"backend": "prometheus", "metric": metric, "unit": unit, "window_hours": hours, "times_are_in": tz_label(tz_minutes),
-            "note": "high_threshold for load is the number of CPU cores when known" if metric == "load" else "",
-            "series": series}
+    local = lambda ts: datetime.fromtimestamp(ts + offset, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
+    found = {"backend": "prometheus", "metric": metric, "unit": unit, "window": {"from": local(start), "to": local(end), "hours": hours},
+             "times_are_in": tz_label(tz_minutes), "host_asked": text(host, 120) or "all hosts", "matched_instances": matched,
+             "note": "high_threshold for load is the number of CPU cores when known" if metric == "load" else "",
+             "series": series}
+    if host and not series:
+        known = ", ".join(sorted(f"{n} ({i})" for i, n in names.items())) or "none"
+        found["note"] = (f"No {metric} data for '{host}' in this window. It matched {', '.join(matched) or 'no machine'}. "
+                         f"Machines that report {metric}: {known}. Ask again with one of these names; do not guess.")
+    return found
 
 
-def query_prometheus(cfg: dict, promql: str, minutes: int = 60) -> dict:
+def query_prometheus(cfg: dict, promql: str, minutes: int = 60, start: int | None = None, end: int | None = None) -> dict:
     uid = text(cfg.get("prometheus_uid"), 80)
     if not uid:
         raise GrafanaError("No Prometheus datasource UID configured")
-    minutes = clamp(minutes, 1, 1440, 60)
-    end = int(time.time())
+    if start is None or end is None:
+        minutes = clamp(minutes, 1, 1440, 60)
+        end = int(time.time())
+        start = end - minutes * 60
+    minutes = max(1, (end - start) // 60)
     data = _get(cfg, f"/api/datasources/proxy/uid/{uid}/api/v1/query_range", {
-        "query": text(promql, 1000), "start": end - minutes * 60, "end": end,
-        "step": max(15, minutes * 60 // 120),
+        "query": text(promql, 1000), "start": start, "end": end,
+        "step": max(15, (end - start) // 120),
     })
     series = []
     for item in (data.get("data", {}).get("result") or [])[:20]:
@@ -405,14 +469,17 @@ def query_prometheus(cfg: dict, promql: str, minutes: int = 60) -> dict:
     return {"backend": "prometheus", "query": promql, "window_minutes": minutes, "series": series}
 
 
-def query_loki(cfg: dict, logql: str, minutes: int = 60, limit: int = 30) -> dict:
+def query_loki(cfg: dict, logql: str, minutes: int = 60, limit: int = 30, start: int | None = None, end: int | None = None) -> dict:
     uid = text(cfg.get("loki_uid"), 80)
     if not uid:
         raise GrafanaError("No Loki datasource UID configured")
-    minutes = clamp(minutes, 1, 1440, 60)
-    end = time.time_ns()
+    if start is None or end is None:
+        minutes = clamp(minutes, 1, 1440, 60)
+        end = int(time.time())
+        start = end - minutes * 60
+    minutes = max(1, (end - start) // 60)
     data = _get(cfg, f"/api/datasources/proxy/uid/{uid}/loki/api/v1/query_range", {
-        "query": text(logql, 1000), "start": end - minutes * 60 * 10**9, "end": end,
+        "query": text(logql, 1000), "start": start * 10**9, "end": end * 10**9,
         "limit": clamp(limit, 1, 50, 30), "direction": "backward",
     })
     lines = []
@@ -433,12 +500,17 @@ def _same_name(a: str, b: str) -> bool:
     return bool(plain(a)) and plain(a) == plain(b)
 
 
-def logins(cfg: dict, *, host: str = "", outcome: str = "success", user: str = "", hours: int = 24, tz_minutes: int = 0) -> dict:
-    """SSH logins to a server: who, from where, how, when. outcome: success | failed."""
+def logins(cfg: dict, *, host: str = "", outcome: str = "success", user: str = "", hours: int = 24, tz_minutes: int = 0,
+           start: int | None = None, end: int | None = None) -> dict:
+    """SSH logins to a server: who, from where, how, when. outcome: success | failed. Window: `hours` before now, or exactly start-end."""
     uid = text(cfg.get("loki_uid"), 80)
     if not uid:
         raise GrafanaError("No Loki datasource UID configured")
-    hours = max(1, min(int(hours or 24), 168))
+    if start is None or end is None:
+        hours = max(1, min(int(hours or 24), 168))
+        end = int(time.time()) + 60
+        start = end - hours * 3600
+    hours = max(1, round((end - start) / 3600))
     failed = outcome == "failed"
     known = loki_label_values(cfg, "host")
     wanted = text(host, 120)
@@ -447,9 +519,8 @@ def logins(cfg: dict, *, host: str = "", outcome: str = "success", user: str = "
         raise GrafanaError(f"No server named '{wanted}' sends logs. Servers with logs: {', '.join(known) or 'none'}")
     selector = '{host="%s"}' % match if match else '{host=~".+"}'
     logql = selector + (' |~ "Failed \\\\S+ for |Invalid user "' if failed else ' |= "Accepted " |= " for "')
-    end = int(time.time()) + 60
     data = _get(cfg, f"/api/datasources/proxy/uid/{uid}/loki/api/v1/query_range", {
-        "query": logql, "start": (end - hours * 3600) * 10**9, "end": end * 10**9, "limit": 5000, "direction": "backward"}).get("data") or {}
+        "query": logql, "start": start * 10**9, "end": end * 10**9, "limit": 5000, "direction": "backward"}).get("data") or {}
     local = lambda ns: f"{datetime.fromtimestamp(ns / 1e9, timezone.utc) + timedelta(minutes=tz_minutes):%Y-%m-%d %H:%M:%S} {tz_label(tz_minutes)}"
     groups: dict[tuple, dict] = {}
     total = 0

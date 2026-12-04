@@ -141,11 +141,10 @@ def attack_types(events: list[dict]) -> dict[str, dict[str, int]]:
     return dict(sorted(out.items(), key=lambda kv: kv[1]["total"], reverse=True))
 
 
-def over_time(events: list[dict], hours: int, step: int) -> tuple[int, dict[str, list[int]]]:
-    """Requests per time step, split by what the firewall did: (start in seconds, {action: counts})."""
-    end = int(time.time()) // step * step + step
-    start = end - int(hours) * 3600
-    slots = (end - start) // step
+def over_time(events: list[dict], start: int, end: int, step: int) -> tuple[int, dict[str, list[int]]]:
+    """Requests per time step between two moments (seconds), split by what the firewall did: (first step, {action: counts})."""
+    start = int(start) // step * step
+    slots = max(1, -(-(int(end) - 1 - start) // step) or 1)
     out = {action: [0] * slots for action in ACTIONS}
     for e in events:
         index = int((e["ns"] / 1e9 - start) // step)
@@ -159,10 +158,15 @@ def brief(e: dict) -> dict:
     return {**{k: e[k] for k in keys if e.get(k)}, **({"query": e["query"][:200]} if e["query"] else {}), **({"matched": e["matched"][:200]} if e["matched"] else {})}
 
 
-def summary(cfg: dict, *, hours=24, action="", text="", limit=15, recorded: dict | None = None) -> dict:
-    """For the AI analyst: what the firewall judged in a period, and the newest requests behind it."""
-    hours = store.clamp(hours, 1, 720, 24)
-    everything = all_requests(cfg, hours, recorded)
+def summary(cfg: dict, *, hours=24, action="", text="", limit=15, recorded: dict | None = None, start=None, end=None) -> dict:
+    """For the AI analyst: what the firewall judged in a period (the `hours` before now, or exactly start-end), and the newest requests behind it."""
+    if start is not None and end is not None:
+        hours = store.clamp(-(-(int(time.time()) - int(start)) // 3600), 1, 720, 24)
+        lo, hi = int(start) * 10**9, (int(end) + 1) * 10**9
+    else:
+        hours = store.clamp(hours, 1, 720, 24)
+        lo, hi = 0, None
+    everything = [e for e in all_requests(cfg, hours, recorded) if e["ns"] >= lo and (hi is None or e["ns"] < hi)]
     events = pick(everything, action=action, text=text)
     return {
         "backend": "open-appsec (web application firewall)", "window_hours": hours, "requests_judged": len(events),
@@ -222,8 +226,10 @@ GATEWAY = '{service_name="appsec-nginx"}'
 _ACCESS = ' |~ "HTTP/[0-9.]+\\" [0-9]{3} "'
 
 
-def gateway_traffic(cfg: dict, hours: int) -> dict[str, dict]:
-    """Per agent server: requests seen, how many were uptime probes, how many were blocked. Remembered for five minutes."""
+def gateway_traffic(cfg: dict, hours: int, end: int | None = None, seconds: int | None = None) -> dict[str, dict]:
+    """Per agent server: requests seen, how many were uptime probes, how many were blocked, in the period ending at `end` (default now).
+    Remembered for five minutes."""
+    span = int(seconds) if seconds else int(hours) * 3600
     def load():
         uid = store.text(cfg.get("loki_uid"), 80)
         if not re.fullmatch(r"[A-Za-z0-9_-]+", uid):
@@ -231,13 +237,13 @@ def gateway_traffic(cfg: dict, hours: int) -> dict[str, dict]:
 
         def count(extra: str) -> dict[str, int]:
             data = (grafana._get(cfg, f"/api/datasources/proxy/uid/{uid}/loki/api/v1/query", {
-                "time": int(time.time()), "query": f"sum by (host) (count_over_time({GATEWAY}{_ACCESS}{extra} [{int(hours)}h]))"}) or {}).get("data") or {}
+                "time": int(end or time.time()), "query": f"sum by (host) (count_over_time({GATEWAY}{_ACCESS}{extra} [{span}s]))"}) or {}).get("data") or {}
             return {(r.get("metric") or {}).get("host", ""): int(float(r["value"][1])) for r in data.get("result", [])}
         with ThreadPoolExecutor(max_workers=3) as pool:
             total, probes, blocked = pool.map(count, ("", ' |= "Blackbox-Exporter"', ' |~ "HTTP/[0-9.]+\\" 403 "'))
         return [{host: {"requests": n, "probes": probes.get(host, 0), "visitors": max(0, n - probes.get(host, 0)), "blocked": blocked.get(host, 0)}
                  for host, n in total.items()}]
-    return _cached((cfg.get("url"), "gateway", int(hours)), 300, load)[0]
+    return _cached((cfg.get("url"), "gateway", span, end), 300, load)[0]
 
 
 _ACCESS_LINE = re.compile(r'^(\S+) \S+ \S+ \[[^\]]+\] "(\S+) (\S+) [^"]*" (\d{3}) \S+ "[^"]*" "([^"]*)"')

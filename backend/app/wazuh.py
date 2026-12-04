@@ -9,6 +9,7 @@ count. The normal correlation then turns those into incidents.
 import hashlib
 import logging
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -246,9 +247,17 @@ def test(cfg: dict) -> dict:
 
 
 
-def search_alerts(cfg: dict, *, agent="", rule_id="", source_ip="", text="", min_level=1, hours=24, limit=20) -> dict:
-    """Recent individual alerts straight from Wazuh, for detail the grouped events do not carry."""
-    filters = [{"range": {"timestamp": {"gte": f"now-{store.clamp(hours, 1, 720, 24)}h"}}},
+def _period(hours, start=None, end=None) -> dict:
+    """The timestamp filter for the `hours` before now, or exactly start-end (epoch seconds)."""
+    if start is not None and end is not None:
+        stamp = lambda s: time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(int(s)))
+        return {"range": {"timestamp": {"gte": stamp(start), "lte": stamp(end)}}}
+    return {"range": {"timestamp": {"gte": f"now-{store.clamp(hours, 1, 720, 24)}h"}}}
+
+
+def search_alerts(cfg: dict, *, agent="", rule_id="", source_ip="", text="", min_level=1, hours=24, limit=20, start=None, end=None) -> dict:
+    """Individual alerts straight from Wazuh, newest first, for detail the grouped events do not carry."""
+    filters = [_period(hours, start, end),
                {"range": {"rule.level": {"gte": store.clamp(min_level, 0, 15, 1)}}}]
     for field, value in (("agent.name", agent), ("rule.id", rule_id), ("data.srcip", source_ip)):
         if store.text(value, 120):
@@ -276,9 +285,9 @@ def search_alerts(cfg: dict, *, agent="", rule_id="", source_ip="", text="", min
     return {"backend": "wazuh", "total_matching": data.get("hits", {}).get("total", {}).get("value", 0), "alerts": alerts}
 
 
-def summary(cfg: dict, *, hours=24, agent="") -> dict:
+def summary(cfg: dict, *, hours=24, agent="", start=None, end=None) -> dict:
     """Totals for a period: by level band, top rules, agents and source IPs."""
-    filters = [{"range": {"timestamp": {"gte": f"now-{store.clamp(hours, 1, 720, 24)}h"}}}]
+    filters = [_period(hours, start, end)]
     if store.text(agent, 120):
         filters.append({"term": {"agent.name": store.text(agent, 120)}})
     client = _Client(cfg)

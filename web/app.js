@@ -332,7 +332,7 @@
 
   const NAV = [
     ['', [['dashboard', 'Dashboard', 'grid'], ['overview', 'Overview', 'home']]],
-    ['Investigate', [['console', 'Enforcer console', 'chat'], ['incidents', 'Incidents', 'alert'], ['queue', 'Queue', 'inbox'], ['events', 'Events', 'list'], ['ip', 'IP lookup', 'globe'], ['approvals', 'Approvals', 'check']]],
+    ['Investigate', [['console', 'Enforcer console', 'chat'], ['timeline', 'Timeline', 'clock'], ['incidents', 'Incidents', 'alert'], ['queue', 'Queue', 'inbox'], ['events', 'Events', 'list'], ['ip', 'IP lookup', 'globe'], ['approvals', 'Approvals', 'check']]],
     ['Monitor', [['watch', 'AI watch', 'eye'], ['forecast', 'Attack forecast', 'radar'], ['logs', 'Logs', 'terminal'], ['infrastructure', 'Infrastructure', 'activity'], ['assets', 'Assets', 'server'],
       ['risk', 'Asset risk', 'shield'], ['vulns', 'Vulnerability priority', 'layers'], ['patches', 'Patch plan', 'tool']]],
     ['Administer', [['users', 'Users', 'users', true], ['announcements', 'Announcements', 'megaphone', true],
@@ -1222,12 +1222,21 @@
       const rows = b.series.map((s, k) => ({ name: s.name, v: s.v[i], k })).filter((r) => r.v !== null && r.v !== undefined).sort((p, q) => q.v - p.v);
       guide.setAttribute('x1', x(i)); guide.setAttribute('x2', x(i)); guide.setAttribute('visibility', 'visible');
       tip.innerHTML = `<b>${esc(when(b.start + i * b.step))}</b>${rows.slice(0, 8).map((r) => `<div><i style="background:${catColor(r.k)}"></i><span>${esc(r.name)}</span><strong>${esc(fmtUnit(r.v, b.unit))}</strong></div>`).join('')
-        || '<div class="muted">No data</div>'}${rows.length > 8 ? `<div class="muted">and ${rows.length - 8} more</div>` : ''}`;
+        || '<div class="muted">No data</div>'}${rows.length > 8 ? `<div class="muted">and ${rows.length - 8} more</div>` : ''}${
+        b.zoom ? '<div class="tip-hint">Click to see this moment in the Timeline</div>' : ''}`;
       tip.hidden = false;
       const left = x(i) + 14 + tip.offsetWidth > W ? x(i) - 14 - tip.offsetWidth : x(i) + 14;
       tip.style.left = `${Math.max(0, left)}px`;
     };
     el.onmouseleave = () => { guide.setAttribute('visibility', 'hidden'); tip.hidden = true; };
+    el.classList.toggle('zoomable', Boolean(b.zoom));
+    el.onclick = b.zoom ? (e) => {
+      const box = el.getBoundingClientRect();
+      const i = Math.max(0, Math.min(n - 1, Math.round(((e.clientX - box.left - L) / (W - L - R)) * (n - 1))));
+      const at = b.start + i * b.step;
+      const half = Math.max(b.step, 5 * 60e3) / 2;
+      openTimeline(at + b.step / 2 - half, Math.min(Date.now(), at + b.step / 2 + half));
+    } : null;
   }
   const drawAllLines = () => document.querySelectorAll('.lchart').forEach(drawLines);
   let lineResize;
@@ -1552,6 +1561,149 @@
 
   const insightView = (name) => async ({ params }) => drawPage(await api(`/insights/${name}${params.toString() ? `?${params}` : ''}`), params, `#/${name}`);
   ['patches', 'forecast', 'ip', 'risk', 'vulns', 'ai-usage'].forEach((name) => { views[name] = insightView(name); });
+
+  const localInput = (iso) => {
+    const d = new Date(iso);
+    if (Number.isNaN(+d)) return '';
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+  };
+  const TIMELINE_SOURCE = { wazuh: 'wazuh', snort: 'snort', openappsec: 'waf' };
+  const openTimeline = (from, to) => {
+    const app = (location.hash.match(/^#\/app\/([^/?]+)/) || [])[1];
+    const p = new URLSearchParams({ start: new Date(from).toISOString(), end: new Date(to).toISOString() });
+    if (TIMELINE_SOURCE[app]) p.set('sources', TIMELINE_SOURCE[app]);
+    location.hash = `#/timeline?${p}`;
+  };
+
+
+  const TL_COLOR = { wazuh: 'var(--cat-1)', snort: 'var(--cat-2)', waf: 'var(--cat-3)', cerberus: 'var(--cat-4)' };
+  const TL_PRESETS = [['15m', 'Last 15 minutes'], ['60m', 'Last 60 minutes'], ['4h', 'Last 4 hours'], ['24h', 'Last 24 hours'], ['7d', 'Last 7 days'], ['30d', 'Last 30 days']];
+  const TL_UNITS = { m: 'minute', h: 'hour', d: 'day' };
+  const TL_LEVELS = [['1', 'All severities'], ['4', 'Medium and above'], ['7', 'High and above'], ['9', 'Critical only']];
+  const sevTone = (s) => (s >= 9 ? 'critical' : s >= 7 ? 'high' : s >= 4 ? 'medium' : 'low');
+  const tlWhen = (ms, day = true) => `${day ? `${new Date(ms).toLocaleDateString([], { day: 'numeric', month: 'short' })} ` : ''}${clock(ms)}`;
+  const tlLabel = (w) => {
+    const preset = TL_PRESETS.find(([k]) => k === w.relative);
+    if (preset) return preset[1];
+    const m = /^(\d+)([mhd])$/.exec(w.relative || '');
+    if (m) return `Last ${m[1]} ${TL_UNITS[m[2]]}${m[1] === '1' ? '' : 's'}`;
+    const s = Date.parse(w.start); const e = Date.parse(w.end);
+    return `${tlWhen(s)} – ${new Date(s).toDateString() === new Date(e).toDateString() ? clock(e) : tlWhen(e)}`;
+  };
+  const tlGo = (change) => {
+    const p = new URLSearchParams(location.hash.split('?')[1] || '');
+    if (change.start) p.delete('range');
+    if (change.range) { p.delete('start'); p.delete('end'); }
+    Object.entries(change).forEach(([k, v]) => { if (v === null || v === undefined || v === '') p.delete(k); else p.set(k, v); });
+    location.hash = `#/timeline${p.toString() ? `?${p}` : ''}`;
+  };
+  let tlData = null;
+
+  views.timeline = async ({ params }) => {
+    const d = await api(`/timeline${params.toString() ? `?${params}` : ''}`);
+    tlData = d;
+    const w = d.window;
+    const s = Date.parse(w.start); const e = Date.parse(w.end);
+    const rel = /^(\d+)([mhd])$/.exec(w.relative || '') || [null, '4', 'h'];
+    const picker = `<div class="tp">
+      <button type="button" class="btn tp-btn" data-action="tp-toggle" aria-haspopup="true">${icon('clock', 16)}<span>${esc(tlLabel(w))}</span>${icon('chevron', 13)}</button>
+      <div class="pop tp-pop" hidden>
+        <div class="tp-sec"><b>Presets</b><div class="tp-grid">${TL_PRESETS.map(([k, t]) => `<button type="button" class="btn ghost sm ${w.relative === k ? 'on' : ''}" data-action="tp-range" data-range="${k}">${esc(t)}</button>`).join('')}
+          <button type="button" class="btn ghost sm" data-action="tp-day" data-day="0">Today</button><button type="button" class="btn ghost sm" data-action="tp-day" data-day="1">Yesterday</button></div></div>
+        <div class="tp-sec"><b>Relative</b><div class="tp-row"><span>Last</span><input type="number" class="tp-n" min="1" max="999" value="${esc(rel[1])}" aria-label="How many">
+          <select class="tp-unit" aria-label="Unit">${Object.entries(TL_UNITS).map(([k, t]) => `<option value="${k}" ${k === rel[2] ? 'selected' : ''}>${t}s</option>`).join('')}</select>
+          <button type="button" class="btn sm primary" data-action="tp-relative">Apply</button></div></div>
+        <div class="tp-sec"><b>Date and time range</b><div class="tp-range">
+          <label><span>From</span><input type="datetime-local" class="tp-from" value="${esc(localInput(w.start))}"></label>
+          <label><span>To</span><input type="datetime-local" class="tp-to" value="${esc(localInput(w.end))}"></label>
+          <button type="button" class="btn sm primary" data-action="tp-between">Apply</button></div></div>
+      </div></div>`;
+    const bar = `<div class="tl-bar"><form class="tl-search" data-form="tl-search">
+        <input type="text" name="q" value="${esc(d.filters.q)}" placeholder="Search what happened: a host, IP, user, rule or word (e.g. ssh, 172.16.3.1)" aria-label="Search">
+        <select name="min" aria-label="Severity" style="width:auto">${TL_LEVELS.map(([v, t]) => `<option value="${v}" ${Number(v) === d.filters.min ? 'selected' : ''}>${t}</option>`).join('')}</select>
+        <button class="btn primary">${icon('search', 15)} Search</button></form>${picker}</div>`;
+    const chips = `<div class="tl-sources">${d.sources.map((x) => `<button type="button" class="tl-chip ${x.selected ? 'on' : ''}" data-action="tl-source" data-src="${esc(x.id)}" ${x.connected ? '' : 'disabled title="Not connected"'}>
+      <i style="background:${TL_COLOR[x.id]}"></i>${esc(x.name)}<b>${x.connected ? (x.total === null ? '—' : fmtNum(x.total)) : 'not connected'}</b></button>`).join('')}</div>`;
+    const step = w.step >= 3600 ? `${w.step / 3600} hour${w.step === 3600 ? '' : 's'}` : `${w.step / 60} minute${w.step === 60 ? '' : 's'}`;
+    const chart = `<div class="card card-pad tl-card"><div class="tl-head"><h2>Events over time</h2><span class="muted small">${esc(tlWhen(s))} – ${esc(tlWhen(e))} · each bar is ${step}</span><span class="spacer"></span>
+      <button type="button" class="btn ghost sm" data-action="tl-zoomout">${icon('search', 14)} Zoom out</button></div>
+      <div class="tl-chart" id="tl-chart"></div><p class="muted small" style="margin:6px 0 0">Drag across the chart to zoom in on a period, or click a bar for just that slice.</p></div>`;
+    const errors = d.errors.map((x) => `<div class="callout">${esc(x.source)}: ${esc(x.error)}</div>`).join('');
+    const names = Object.fromEntries(d.sources.map((x) => [x.id, x.name]));
+    const list = appTable({
+      title: `What happened · newest first${d.matching_items > d.items.length ? ` · showing ${fmtNum(d.items.length)} of ${fmtNum(d.matching_items)}` : ''}`,
+      note: d.note, empty: 'Nothing matches in this period. Widen the time range, clear the search or lower the severity.',
+      columns: [{ key: 'time', label: 'Time', kind: 'text' }, { key: 'source', label: 'Source', kind: 'badge' }, { key: 'severity', label: 'Severity', kind: 'badge' },
+        { key: 'title', label: 'What happened', kind: 'wrap' }, { key: 'host', label: 'Host / asset', kind: 'text' }, { key: 'ip', label: 'Address', kind: 'mono' }],
+      rows: d.items.map((i) => ({ time: i.time ? `${tlWhen(Date.parse(i.time))}:${String(new Date(Date.parse(i.time)).getSeconds()).padStart(2, '0')}` : '', source: { text: names[i.source] || i.source, tone: '' }, severity: { text: String(i.severity), tone: sevTone(i.severity) },
+        title: i.title, host: i.host, ip: i.ip, _detail: [i.ref, i.user && `User: ${i.user}`, i.detail].filter(Boolean).join('\n\n') || i.title })),
+    });
+    const ask = `What happened between ${localInput(w.start).replace('T', ' ')} and ${localInput(w.end).replace('T', ' ')}${d.filters.q ? ` involving "${d.filters.q}"` : ''}? `
+      + 'Check every source for exactly that window and lead with the most important activity.';
+    return {
+      html: page('Timeline', 'Everything your connected tools saw in one time window, on one chart and one list.',
+        `<a class="btn" href="#/console?q=${encodeURIComponent(ask)}">${icon('spark', 16)} Ask AI about this period</a>`, bar + chips + errors + chart + list),
+      mount: () => { const el = $('#tl-chart'); if (el) drawTimeline(el, d); },
+    };
+  };
+
+  function drawTimeline(el, d) {
+    const W = Math.max(320, el.clientWidth); const H = 210; const L = 56; const R = 8; const T = 10; const B = 24;
+    const keys = d.sources.filter((x) => x.selected && x.total !== null).map((x) => x.id);
+    const data = d.histogram; const n = Math.max(1, data.length); const stepMs = d.window.step * 1000;
+    const sum = (b) => keys.reduce((a, k) => a + (b[k] || 0), 0);
+    const max = Math.max(1, ...data.map(sum));
+    const bw = (W - L - R) / n;
+    const y = (v) => T + (1 - v / max) * (H - T - B);
+    const day = data.length && data[data.length - 1].t - data[0].t > 36 * 3600e3;
+    let bars = '';
+    data.forEach((b, i) => {
+      let acc = 0;
+      keys.forEach((k) => {
+        const v = b[k] || 0;
+        if (!v) return;
+        const top = y(acc + v); const h = y(acc) - top; acc += v;
+        bars += `<rect x="${(L + i * bw + 0.5).toFixed(1)}" y="${top.toFixed(1)}" width="${Math.max(1, bw - 1).toFixed(1)}" height="${Math.max(0.6, h).toFixed(1)}" style="fill:${TL_COLOR[k]}"/>`;
+      });
+    });
+    const grid = [0, 0.5, 1].map((f) => { const yy = y(max * f).toFixed(1);
+      return `<line class="lc-grid" x1="${L}" x2="${W - R}" y1="${yy}" y2="${yy}"/><text class="lc-axis" x="${L - 8}" y="${yy}" dy="4" text-anchor="end">${esc(fmtNum(Math.round(max * f)))}</text>`; }).join('');
+    const ticks = data.length ? [0, 0.25, 0.5, 0.75, 1].map((f, k) => { const i = Math.min(n - 1, Math.round(f * (n - 1)));
+      return `<text class="lc-axis" x="${(L + i * bw + bw / 2).toFixed(1)}" y="${H - 6}" text-anchor="${k === 0 ? 'start' : k === 4 ? 'end' : 'middle'}">${esc(tlWhen(data[i].t, day))}</text>`; }).join('') : '';
+    el.innerHTML = `<svg width="${W}" height="${H}" role="img" aria-label="Events over time by source">${grid}${bars}${ticks}
+      <rect class="tl-sel" x="0" y="${T}" width="0" height="${H - T - B}" visibility="hidden"/><line class="lc-guide" y1="${T}" y2="${H - B}" x1="0" x2="0" visibility="hidden"/></svg>
+      <div class="lc-tip" hidden></div>`;
+    if (!data.length) return;
+    const sel = $('.tl-sel', el); const guide = $('.lc-guide', el); const tip = $('.lc-tip', el);
+    const xAt = (ev) => Math.max(L, Math.min(W - R, ev.clientX - el.getBoundingClientRect().left));
+    const indexAt = (x) => Math.max(0, Math.min(n - 1, Math.floor((x - L) / bw)));
+    const timeAt = (x) => data[0].t + ((x - L) / bw) * stepMs;
+    let from = null;
+    el.onmousedown = (ev) => { if (ev.button === 0) { from = xAt(ev); ev.preventDefault(); } };
+    el.onmousemove = (ev) => {
+      const x = xAt(ev); const i = indexAt(x); const b = data[i];
+      if (from !== null) {
+        sel.setAttribute('x', Math.min(from, x)); sel.setAttribute('width', Math.abs(x - from)); sel.setAttribute('visibility', 'visible');
+      }
+      guide.setAttribute('x1', L + i * bw + bw / 2); guide.setAttribute('x2', L + i * bw + bw / 2); guide.setAttribute('visibility', 'visible');
+      tip.innerHTML = `<b>${esc(tlWhen(b.t))} – ${esc(clock(b.t + stepMs))}</b>${keys.map((k) => `<div><i style="background:${TL_COLOR[k]}"></i><span>${esc((d.sources.find((x) => x.id === k) || {}).name || k)}</span><strong>${esc(fmtNum(b[k] || 0))}</strong></div>`).join('')}
+        <div class="tip-hint">${from !== null ? 'Release to zoom in on the selection' : 'Click to zoom in, or drag to pick a period'}</div>`;
+      tip.hidden = false;
+      const left = x + 14 + tip.offsetWidth > W ? x - 14 - tip.offsetWidth : x + 14;
+      tip.style.left = `${Math.max(0, left)}px`;
+    };
+    el.onmouseleave = () => { guide.setAttribute('visibility', 'hidden'); tip.hidden = true; };
+    window.onmouseup = (ev) => {
+      if (from === null) return;
+      const to = xAt(ev); const a = Math.min(from, to); const z = Math.max(from, to);
+      from = null; window.onmouseup = null;
+      let start; let end;
+      if (z - a < 4) { const i = indexAt(a); start = data[i].t; end = data[i].t + stepMs; } else { start = timeAt(a); end = timeAt(z); }
+      if (end - start < 60e3) end = start + 60e3;
+      tlGo({ start: new Date(start).toISOString(), end: new Date(Math.min(Date.now(), end)).toISOString() });
+    };
+  }
 
   function drawPage(d, params, base, topTitle = '') {
     d = { filters: [], tiles: [], blocks: [], ...d };
@@ -2590,6 +2742,38 @@ Authorization: Bearer &lt;token&gt;
 
 
   const actions = {
+    'tp-toggle'(el) { const pop = el.parentElement.querySelector('.tp-pop'); pop.hidden = !pop.hidden; },
+    'tp-range'(el) { tlGo({ range: el.dataset.range }); },
+    'tp-day'(el) {
+      const from = new Date(); from.setHours(0, 0, 0, 0); from.setDate(from.getDate() - Number(el.dataset.day));
+      const to = el.dataset.day === '0' ? new Date() : new Date(from.getTime() + 86400e3);
+      tlGo({ start: from.toISOString(), end: to.toISOString() });
+    },
+    'tp-relative'(el) {
+      const pop = el.closest('.tp-pop');
+      const n = Math.max(1, Math.min(999, Math.round(Number(pop.querySelector('.tp-n').value)) || 1));
+      tlGo({ range: `${n}${pop.querySelector('.tp-unit').value}` });
+    },
+    'tp-between'(el) {
+      const pop = el.closest('.tp-pop');
+      const from = new Date(pop.querySelector('.tp-from').value); const to = new Date(pop.querySelector('.tp-to').value);
+      if (Number.isNaN(+from) || Number.isNaN(+to)) { toast('Pick both a From and a To time', true); return; }
+      if (from >= to) { toast('From must be before To', true); return; }
+      if (from > new Date()) { toast('That range is in the future', true); return; }
+      tlGo({ start: from.toISOString(), end: to.toISOString() });
+    },
+    'tl-source'(el) {
+      const usable = tlData.sources.filter((x) => x.connected).map((x) => x.id);
+      const on = new Set(tlData.sources.filter((x) => x.selected && x.connected).map((x) => x.id));
+      if (on.has(el.dataset.src)) on.delete(el.dataset.src); else on.add(el.dataset.src);
+      if (!on.size) { toast('Keep at least one source selected'); return; }
+      tlGo({ sources: on.size === usable.length ? '' : [...on].join(',') });
+    },
+    'tl-zoomout'() {
+      const s = Date.parse(tlData.window.start); const e = Date.parse(tlData.window.end); const span = e - s;
+      const end = Math.min(Date.now(), e + span / 2);
+      tlGo({ start: new Date(Math.max(end - span * 2, Date.now() - 30 * 86400e3)).toISOString(), end: new Date(end).toISOString() });
+    },
     async logout() { await api('/auth/logout', { method: 'POST' }); state.user = null; clearChat(); boot(); },
     theme() { theme.toggle(); },
     drawer() {
@@ -3149,9 +3333,15 @@ Authorization: Bearer &lt;token&gt;
     'app-filter'(f) {
       const p = new URLSearchParams();
       new FormData(f).forEach((v, k) => { if (String(v).trim()) p.set(k, String(v).trim()); });
+      const kept = new URLSearchParams(location.hash.split('?')[1] || '');
+      if (['hours', 'range'].some((k) => p.get(k) === 'custom') && kept.get('start')) {
+        ['hours', 'range'].forEach((k) => { if (p.get(k) === 'custom') p.delete(k); });
+        p.set('start', kept.get('start')); p.set('end', kept.get('end') || '');
+      }
       const target = `${f.dataset.base}${p.toString() ? `?${p}` : ''}`;
       if (location.hash === target) route(); else location.hash = target;
     },
+    'tl-search'(f) { tlGo({ q: f.q.value.trim(), min: f.min.value === '1' ? '' : f.min.value }); },
     ask(f) { const q = f.q.value.trim(); if (q) location.hash = `#/console?q=${encodeURIComponent(q)}`; },
     chat(f) { if (state.busy) return; const q = f.q.value; f.q.value = ''; f.q.style.height = 'auto'; sendChat(q); },
     async server(f, by) {

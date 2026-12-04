@@ -49,6 +49,20 @@ def is_configured(cfg: dict) -> bool:
     return bool(cfg.get("host") and cfg.get("from_email"))
 
 
+def _login(server: smtplib.SMTP, username: str, password: str) -> None:
+    """Sign in with a single mechanism when PLAIN is offered.
+
+    smtplib.login() falls back to the next mechanism after a 535; Gmail drops the connection at that
+    point, so the real "bad credentials" answer surfaced as "Connection unexpectedly closed".
+    """
+    server.ehlo_or_helo_if_needed()
+    if "plain" in server.esmtp_features.get("auth", "").lower().split():
+        server.user, server.password = username, password
+        server.auth("PLAIN", server.auth_plain)
+    else:
+        server.login(username, password)
+
+
 def _deliver(cfg: dict, recipient: str, subject: str, html_body: str, text_body: str,
              attachments: list[tuple[str, bytes, str, str]] | None = None) -> None:
     msg = EmailMessage()
@@ -79,12 +93,13 @@ def _deliver(cfg: dict, recipient: str, subject: str, html_body: str, text_body:
             if security == "starttls":
                 server.starttls(context=context)
             if cfg.get("username"):
-                server.login(cfg["username"], cfg.get("password", ""))
+                _login(server, cfg["username"], cfg.get("password", ""))
             server.send_message(msg)
     except smtplib.SMTPAuthenticationError as exc:
         if cfg.get("provider") == "gmail":
-            raise MailError("Gmail rejected the sign-in. Use a 16-letter app password (not your normal password); "
-                            "2-Step Verification must be turned on for the Google account.") from exc
+            raise MailError("Gmail rejected the app password (535 bad credentials). It may have been revoked: create a new "
+                            "16-letter app password at myaccount.google.com/apppasswords and paste it here. "
+                            "2-Step Verification must be on for the Google account.") from exc
         raise MailError("The mail server rejected the username or password.") from exc
     except (smtplib.SMTPException, OSError, ValueError) as exc:
         raise MailError(str(exc)[:300] or exc.__class__.__name__) from exc
