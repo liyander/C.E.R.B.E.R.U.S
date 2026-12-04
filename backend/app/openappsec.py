@@ -275,11 +275,14 @@ def all_requests(cfg: dict, hours: int, recorded: dict | None = None) -> list[di
     """
     events = requests(cfg, hours)
     recorded = recorded or {"assets": [], "agents": []}
-    if not recorded["assets"]:
-        return events
     try:
         blocked, live = gateway_blocked(cfg, hours), live_agents(cfg)
     except grafana.GrafanaError:
+        return events
+    # A live agent that reported no request at all in the period logs to the cloud only: its gateway's
+    # 403s are its blocks, even when no inventory says which asset they belong to.
+    silent_hosts = {a["host"] for a in live.values() if a.get("host")} - {e["host"] for e in events}
+    if not recorded["assets"] and not silent_hosts:
         return events
     servers: dict[str, list[str]] = {}
     profile_server = {a["profile"]: live[a["id"]]["host"] for a in recorded["agents"] if a.get("profile") and a["id"] in live}
@@ -297,7 +300,7 @@ def all_requests(cfg: dict, hours: int, recorded: dict | None = None) -> list[di
             continue
         silent = [name for name in behind if name not in reporting]
         asset = behind[0] if len(behind) == 1 else silent[0] if len(silent) == 1 else ""
-        if not asset:
+        if not asset and b["host"] not in silent_hosts:
             continue
         extra.append({
             "ns": b["ns"], "host": b["host"], "time": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(b["ns"] / 1e9)) + "Z", "action": "Prevent", "severity": "",
