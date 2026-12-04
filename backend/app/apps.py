@@ -749,7 +749,11 @@ def _oa(ctx) -> dict:
     cfg, q = ctx["cfg"], ctx["q"]
     w = window(q)
     everything = in_window(openappsec.all_requests(cfg, min(720, w["back_hours"]), cfg.get("_inventory")), w)
-    hosts = sorted({e["host"] for e in everything if e["host"]} | ({q["host"]} if q.get("host") else set()))
+    try:  # agents that judged nothing in this period are still agents: list every one seen in the last week
+        live = {a["host"] for a in openappsec.live_agents(cfg).values() if a.get("host")}
+    except grafana.GrafanaError:
+        live = set()
+    hosts = sorted({e["host"] for e in everything if e["host"]} | live | ({q["host"]} if q.get("host") else set()))
     host = store.text(q.get("host"), 120)
     events = openappsec.pick(everything, host=host)
     return {"cfg": cfg, "q": q, "w": w, "hours": w["back_hours"], "host": host, "events": events,
@@ -1199,6 +1203,21 @@ def _number(value):
     return None if number != number or number in (float("inf"), float("-inf")) else float(f"{number:.5g}")
 
 
+def _resolve_ds(cfg, raw_ds, values: dict) -> tuple[str, str]:
+    """Resolve a panel/target datasource (dict, string, or None) to (kind, uid)."""
+    if isinstance(raw_ds, dict):
+        kind = str(raw_ds.get("type") or "prometheus")
+        uid = _fill(raw_ds.get("uid"), values)
+    elif isinstance(raw_ds, str) and raw_ds.strip():
+        uid = _fill(raw_ds, values)
+        kind = "loki" if "loki" in raw_ds.lower() else "prometheus"
+    else:
+        kind, uid = "prometheus", ""
+    if not uid or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", uid):
+        uid = str(cfg.get(f"{kind}_uid") or cfg.get("prometheus_uid") or "")
+    return kind, uid
+
+
 def _panel_data(cfg, panel: dict, values: dict, start: int, end: int, step: int) -> dict:
     """Run one panel's queries. Returns {'series': [...], 'logs': [...], 'queries': [...], 'error': ''}."""
     kind_of_panel, out = panel.get("type"), {"series": [], "logs": [], "queries": [], "error": ""}
@@ -1209,8 +1228,8 @@ def _panel_data(cfg, panel: dict, values: dict, start: int, end: int, step: int)
         expr = target.get("expr") or target.get("query")
         if target.get("hide") or not isinstance(expr, str) or not expr.strip():
             continue
-        ds = target.get("datasource") if isinstance(target.get("datasource"), dict) else panel.get("datasource") if isinstance(panel.get("datasource"), dict) else {}
-        kind, uid, expr = ds.get("type", "prometheus"), _fill(ds.get("uid"), values), _fill(expr, values)
+        kind, uid = _resolve_ds(cfg, target.get("datasource") or panel.get("datasource"), values)
+        expr = _fill(expr, values)
         out["queries"].append({"expr": expr, "ds": kind})
         if kind not in ("prometheus", "loki"):
             out["error"] = f"CERBERUS cannot read '{kind}' data sources yet."
@@ -1238,7 +1257,13 @@ def _panel_data(cfg, panel: dict, values: dict, start: int, end: int, step: int)
             else:
                 out["error"] = str(exc)[:240]
                 continue
-        for item in (data or {}).get("result", []) if isinstance((data or {}).get("result"), list) else []:
+        result = (data or {}).get("result")
+        if (data or {}).get("resultType") == "scalar" and isinstance(result, list) and len(result) == 2:
+            val = _number(result[1])
+            if val is not None:
+                out["series"].append({"target": target, "metric": {}, "points": [(float(result[0]), val)]})
+            continue
+        for item in result if isinstance(result, list) else []:
             if not isinstance(item, dict):
                 continue
             points = item.get("values") or ([item["value"]] if item.get("value") else [])
@@ -1438,6 +1463,7 @@ def gf_dashboard(ctx) -> dict:
     values, filters = _variables(cfg, dash, q)
     values.update({"__interval": f"{step}s", "__rate_interval": f"{max(step + 15, 60)}s", "__range": f"{seconds}s", "__range_s": seconds,
                    "__interval_ms": step * 1000, "__range_ms": seconds * 1000})
+    values.setdefault("interval", f"{step}s")
     sections = _sections(dash)
     raw_section = q.get("section", "0" if len(sections) > 1 else "0")
     if raw_section == "all" and len(sections) > 1:

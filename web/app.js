@@ -1409,13 +1409,13 @@
   const dashGauge = (b, pid = '') => {
     const has = typeof b.value === 'number';
     const part = has ? Math.max(0, Math.min(1, (b.value - b.min) / ((b.max - b.min) || 1))) : 0;
-    const arc = 'M14 64A46 46 0 0 1 106 64'; const len = 144.5;
+    const arc = 'M14 62A46 46 0 0 1 106 62'; const len = 144.5;
     return `<div class="card dgauge" title="${esc(b.title)}">${panelHead(b, pid, 'span')}
-      <svg viewBox="0 0 120 76" role="img" aria-label="${esc(b.title)}"><path class="dg-track" d="${arc}"/>
-        <path class="dg-fill" d="${arc}" style="stroke:${TONE_VAR[b.tone] || 'var(--accent)'};stroke-dasharray:${(part * len).toFixed(1)} ${len}"/>
-        <text x="60" y="58" text-anchor="middle">${esc(has ? fmtUnit(b.value, b.unit) : 'No data')}</text>
-        <text class="dg-minmax" x="14" y="74" text-anchor="start">${esc(fmtUnit(b.min, b.unit))}</text>
-        <text class="dg-minmax" x="106" y="74" text-anchor="end">${esc(fmtUnit(b.max, b.unit))}</text></svg></div>`;
+      <svg class="dg-svg" viewBox="0 0 120 82" role="img" aria-label="${esc(b.title)}"><path class="dg-track" d="${arc}"/>
+        ${has && part > 0.001 ? `<path class="dg-fill" d="${arc}" style="stroke:${TONE_VAR[b.tone] || 'var(--accent)'};stroke-dasharray:${(part * len).toFixed(1)} ${len}"/>` : ''}
+        <text class="${has ? 'dg-val' : 'dg-empty'}" x="60" y="56" text-anchor="middle">${esc(has ? fmtUnit(b.value, b.unit) : 'No data')}</text>
+        <text class="dg-minmax" x="14" y="77" text-anchor="start">${esc(fmtUnit(b.min, b.unit))}</text>
+        <text class="dg-minmax" x="106" y="77" text-anchor="end">${esc(fmtUnit(b.max, b.unit))}</text></svg></div>`;
   };
   const dashBars = (b, pid = '') => {
     const max = b.max || Math.max(0, ...b.items.map((i) => i.value)) || 1;
@@ -2025,10 +2025,11 @@
   function drawPage(d, params, base, topTitle = '') {
     d = { filters: [], tiles: [], blocks: [], ...d };
     const gf = grafanaChrome(d.grafana, base);
-    const filters = d.filters.length ? `<form class="row app-filters" data-form="app-filter" data-base="${esc(base)}">${d.filters.map((f) => `<label class="fl"><span>${esc(f.label)}</span>${(f.kind === 'select'
+    const hasTextFilter = d.filters.some((f) => f.kind !== 'select');
+    const filters = d.filters.length ? `<form class="row app-filters ${d.grafana ? 'gf-vars' : ''}" data-form="app-filter" data-base="${esc(base)}">${d.filters.map((f) => `<label class="fl"><span>${esc(f.label)}</span>${(f.kind === 'select'
       ? `<select name="${esc(f.name)}" style="width:auto" aria-label="${esc(f.label)}" data-change="submit-form">${f.options.map(([v, t]) => `<option value="${esc(v)}" ${v === f.value ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select>`
       : `<input type="text" name="${esc(f.name)}" value="${esc(f.value)}" placeholder="${esc(f.label)}" aria-label="${esc(f.label)}" style="width:${Number(f.width) || 220}px">`)}</label>`).join('')}
-      <button class="btn">Apply</button>${params.toString() ? `<a class="btn ghost" href="${esc(base)}">Clear</a>` : ''}</form>` : '';
+      ${hasTextFilter ? '<button class="btn">Apply</button>' : ''}${params.toString() && !d.grafana ? `<a class="btn ghost" href="${esc(base)}">Clear</a>` : ''}</form>` : '';
     const tiles = d.tiles.length ? `<div class="stats app-stats" style="--n:${Math.min(4, d.tiles.length)}">${d.tiles.map(appTile).join('')}</div>` : '';
     let body = '';
     let run = [];

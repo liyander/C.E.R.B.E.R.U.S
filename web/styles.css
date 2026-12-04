@@ -918,7 +918,7 @@ tr.open td { background: var(--hover); }
 .dtile.t-ok { background: var(--ok-soft); } .dtile.t-critical { background: var(--bad-soft); }
 .dgauge { display: flex; flex-direction: column; align-items: center; padding: 9px 10px 6px; }
 .dgauge > span { align-self: stretch; text-align: center; }
-.dgauge svg { flex: 1; min-height: 0; width: 100%; max-height: 150px; }
+.dgauge > svg.dg-svg { flex: 1; min-height: 0; width: 100%; max-height: 150px; }
 .dg-track, .dg-fill { fill: none; stroke-width: 11; stroke-linecap: round; }
 .dg-track { stroke: var(--hover); }
 .dgauge text { fill: var(--text); font-size: 17px; font-weight: 600; font-variant-numeric: tabular-nums; }
@@ -1094,14 +1094,14 @@ input:focus, select:focus, textarea:focus { outline: 0; border-color: var(--acce
 .dcell { grid-column: span 12; }
 .dcell.d2 { grid-column: span 2; } .dcell.d3 { grid-column: span 3; } .dcell.d4 { grid-column: span 4; } .dcell.d6 { grid-column: span 6; }
 .dcell .lchart { min-height: 200px; }
-.dgauge svg { height: 100px; flex: none; }
+.dgauge > svg.dg-svg { height: 104px; flex: none; }
 .dtile { padding: 10px 14px; min-height: 64px; }
 .d2 .dtile b { font-size: 20px; }
 @container view (min-width: 1420px) {
   .dash-grid { grid-template-columns: repeat(24, minmax(0, 1fr)); grid-auto-rows: minmax(28px, auto); gap: 10px; }
   .dash-grid .dcell { grid-column: var(--gx) / span var(--gw); grid-row: var(--gy) / span var(--gh); }
   .dcell .lchart { min-height: 150px; }
-  .dgauge svg { height: auto; flex: 1; }
+  .dgauge > svg.dg-svg { height: auto; flex: 1; }
   .dtile { min-height: 0; }
   .d2 .dtile { padding: 6px 10px; } .d2 .dtile b { font-size: 18px; }
 }
@@ -1770,3 +1770,113 @@ tr:hover .tagbtn, .logrow:hover .tagbtn, .frow:hover .tagbtn, .tagbtn:focus-visi
 .msg.user .bubble { border-radius: 10px 10px 3px 10px; }
 .logrow { font-size: 12.5px; padding: 7px 44px 7px 14px; }
 .frow { border-left-width: 3px; }
+
+/* ── Elevated Enterprise UI Craft & Streamlined Grafana Chrome ── */
+:root[data-theme=dark] .card {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .04), 0 1px 2px rgba(0, 0, 0, .28);
+}
+:root:not([data-theme=dark]) .card {
+  box-shadow: 0 1px 2px rgba(15, 23, 42, .04), 0 1px 1px rgba(15, 23, 42, .02);
+}
+.btn {
+  transition: background .12s ease, border-color .12s ease, color .12s ease, box-shadow .12s ease;
+}
+.btn:not(.primary):not(.ghost):not(.danger-solid) {
+  background: var(--surface);
+  border-color: var(--line-strong);
+}
+.btn:not(.primary):not(.ghost):not(.danger-solid):hover {
+  background: var(--hover);
+  border-color: var(--muted);
+}
+.btn.primary {
+  font-weight: 600;
+  letter-spacing: -.005em;
+}
+
+/* Floating Panel Actions — never truncate titles or collide with narrow gauges */
+.dcell > .card { position: relative; }
+.panel-head { position: relative; min-height: 20px; }
+.panel-title { flex: 1; min-width: 0; }
+.panel-title h2, .panel-title > span { font-size: 13px; font-weight: 600; letter-spacing: -.01em; }
+.panel-info {
+  width: 15px; height: 15px; font-size: 10px; opacity: .6; border-color: var(--line-strong);
+  transition: opacity .12s, color .12s, border-color .12s;
+}
+.panel-info:hover { opacity: 1; color: var(--text); border-color: var(--muted); }
+.dcell .panel-actions {
+  position: absolute; top: -3px; right: -4px; z-index: 5;
+  background: var(--surface); border: 1px solid var(--line-strong);
+  border-radius: 6px; padding: 1px 2px; box-shadow: var(--shadow);
+  opacity: 0; pointer-events: none; transition: opacity .12s ease;
+}
+.dcell .dtable > .panel-head .panel-actions { top: 6px; right: 8px; }
+.dcell > .card:hover .panel-actions,
+.dcell .panel-actions:focus-within { opacity: 1; pointer-events: auto; }
+.panel-act { width: 22px; height: 22px; border-radius: 4px; }
+.panel-act svg { width: 13px; height: 13px; flex: none; }
+
+/* Crisp Gauge & Stat Tile Polish */
+.dgauge { padding: 11px 12px 9px; }
+.dgauge .panel-head { align-self: stretch; margin-bottom: 4px; }
+.dgauge text.dg-val { fill: var(--text); font-size: 18px; font-weight: 700; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
+.dgauge text.dg-empty { fill: var(--muted); font-size: 12.5px; font-weight: 500; }
+.dgauge .dg-minmax { fill: var(--muted); font-size: 9.5px; font-family: var(--mono); opacity: .75; }
+.dgauge .dg-track { stroke: var(--surface-2); stroke-width: 9.5; }
+.dgauge .dg-fill { stroke-width: 9.5; }
+
+.dtile { padding: 11px 14px; gap: 3px; }
+.dtile > span { font-size: 11.5px; font-weight: 500; color: var(--muted); letter-spacing: .01em; }
+.dtile > b { font-size: 22px; font-weight: 700; letter-spacing: -.02em; color: var(--text); }
+.dtile.t-ok { background: transparent; box-shadow: inset 0 2px 0 var(--ok); }
+.dtile.t-medium { background: transparent; box-shadow: inset 0 2px 0 var(--warn); }
+.dtile.t-high { background: transparent; box-shadow: inset 0 2px 0 var(--high); }
+.dtile.t-critical { background: color-mix(in srgb, var(--bad-soft) 55%, transparent); box-shadow: inset 0 2px 0 var(--bad); }
+
+.dbars { padding: 11px 14px 12px; gap: 10px; }
+.dbars .panel-head { margin-bottom: 2px; }
+.dbar > div { font-size: 12.5px; }
+.dbar > i { height: 5px; border-radius: 999px; background: var(--surface-2); }
+.dbar u { border-radius: 999px; }
+
+/* Streamlined Grafana Toolbar, Sections & Variable Strip */
+.gf-bar {
+  padding: 8px 12px; margin-bottom: 8px;
+  background: var(--surface); border-color: var(--line);
+}
+.gf-sections {
+  margin-bottom: 10px; gap: 2px; border-bottom: 1px solid var(--line);
+  scrollbar-width: none;
+  mask-image: linear-gradient(90deg, #000 0, #000 calc(100% - 28px), transparent 100%);
+  -webkit-mask-image: linear-gradient(90deg, #000 0, #000 calc(100% - 28px), transparent 100%);
+  padding-right: 28px;
+}
+.gf-sections::-webkit-scrollbar { display: none; }
+.gf-sec-tab { padding: 6px 11px; font-size: 12.5px; border-radius: 6px 6px 0 0; }
+.gf-sec-tab:hover { background: var(--hover); }
+.gf-sec-tab.on { background: color-mix(in srgb, var(--accent-soft) 50%, transparent); }
+
+.app-filters.gf-vars {
+  padding: 7px 12px; margin: 0 0 12px; gap: 8px 14px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+  align-items: center;
+}
+.app-filters.gf-vars .fl { flex-direction: row; align-items: center; gap: 7px; }
+.app-filters.gf-vars .fl > span {
+  font-size: 11px; font-weight: 600; color: var(--muted);
+  text-transform: uppercase; letter-spacing: .05em; padding-left: 0;
+}
+.app-filters.gf-vars select,
+.app-filters.gf-vars input[type=text] {
+  height: 29px; padding: 3px 9px; font-size: 12.5px; border-radius: 6px;
+  background: var(--surface); border-color: var(--line-strong);
+}
+
+/* Overall Sidebar, Topbar & Page Polish */
+.sidebar { background: var(--panel); }
+.topbar { background: var(--surface); }
+.nav a { font-size: 13px; padding: 6px 10px; }
+.nav a.active { box-shadow: inset 0 0 0 1px var(--accent-line); }
+.page-head { margin-bottom: 14px; }
+.page-head h1 { font-size: 20px; font-weight: 650; }
+.page-head p { font-size: 13px; }
