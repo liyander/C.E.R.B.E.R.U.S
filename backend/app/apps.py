@@ -1355,7 +1355,7 @@ def _panel_blocks(panel: dict, data: dict, start: int, step: int) -> list[dict]:
             return [{**meta, "type": "tiles", "title": title, "items": [{**_stat_tile(panel, title, None), "hint": note}]}]
         items = []
         for s in series[:8]:
-            t = _stat_tile(panel, title if len(series) == 1 else f"{title} · {s['name']}", _last(s["points"]))
+            t = _stat_tile(panel, title if len(series) == 1 else s["name"], _last(s["points"]))
             sp = _spark(s["points"])
             if sp:
                 t["spark"] = sp

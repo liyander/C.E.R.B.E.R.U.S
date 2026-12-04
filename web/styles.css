@@ -1050,7 +1050,8 @@ input:focus, select:focus, textarea:focus { outline: 0; border-color: var(--acce
 .page-head { margin-bottom: 16px; align-items: center; }
 .page-head h1 { font-size: 21px; font-weight: 600; letter-spacing: -.02em; gap: 10px; }
 .page-head p { font-size: 13.5px; margin-top: 2px; color: var(--muted); }
-.page-head h1 + p { padding-left: 44px; }
+.page-head h1 + p { padding-left: 0; }
+.page-head:has(.nav-ico) h1 + p { padding-left: 44px; }
 .nav-ico.big { width: 34px; height: 34px; border-radius: 8px; }
 .field input, .field select, .field textarea { max-width: 720px; }
 
@@ -1703,3 +1704,69 @@ dialog.panel-modal::backdrop { background: rgba(9, 12, 18, .62); }
 .infra-bar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
 .infra-bar input[type=text] { width: 240px; padding: 6px 11px; height: 32px; font-size: 13px; }
 .host.infra-hidden { display: none; }
+
+/* ── Visual Polish & Bug Fixes (Tables, Grafana Panels, Dashboard, Dark Mode) ── */
+th.num, td.num { text-align: right; font-variant-numeric: tabular-nums; }
+td.num { font-weight: 600; color: var(--text); }
+.tagbtn { opacity: .14; }
+tr:hover .tagbtn, .logrow:hover .tagbtn, .frow:hover .tagbtn, .tagbtn:focus-visible, .tagbtn.on { opacity: 1; }
+
+/* Unified Grafana Panel Cards & Tables */
+.dcell > .card { transition: border-color .14s ease; }
+.dcell > .card:hover { border-color: var(--line-strong); }
+.panel-actions { opacity: .42; }
+.dtiles { position: relative; }
+.dtile-float-acts { position: absolute; top: 6px; right: 6px; z-index: 2; opacity: 0; transition: opacity .12s; }
+.dtiles:hover .dtile-float-acts, .dtile-float-acts:focus-within { opacity: 1; }
+
+.dtable > .panel-head {
+  padding: 10px 14px; margin: 0;
+  background: var(--panel); border-bottom: 1px solid var(--line);
+}
+.dtable > .dtable-inner {
+  flex: 1; min-height: 0; display: flex; flex-direction: column;
+  border: 0; border-radius: 0; box-shadow: none; background: transparent;
+}
+.dtable > .dtable-inner .table-scroll { flex: 1; min-height: 0; max-height: 360px; overflow: auto; }
+.dtable > .dtable-empty {
+  flex: 1; display: grid; place-items: center; min-height: 110px;
+  border: 0; border-radius: 0; box-shadow: none; background: transparent;
+  font-size: 13px; color: var(--muted); padding: 20px;
+}
+.dtable td.mono.brk { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dtable .logcell { font-size: 12px; line-height: 1.45; color: var(--text); }
+.dtable td { padding: 8px 14px; font-size: 13px; }
+.dtable th { padding: 8px 14px; background: var(--surface-2); border-bottom: 1px solid var(--line); }
+.pm-table { border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }
+.pm-table .table-scroll { max-height: 62vh !important; }
+.pm-table td.mono.brk { max-width: none; white-space: normal; overflow-wrap: anywhere; }
+
+/* Executive Dashboard & Vital Cards Polish */
+.threat-hero {
+  padding: 20px 24px; border-left-width: 3px;
+  background: var(--surface);
+}
+.threat-why li a {
+  padding: 6px 10px; margin: 0 -10px; border-radius: 6px;
+  transition: background .12s;
+}
+.threat-why li a:hover { background: var(--hover); text-decoration: none; }
+.vital { border-top-width: 2px; transition: border-color .14s ease, box-shadow .14s ease; }
+.vital:hover { transform: none; border-color: var(--line-strong); box-shadow: 0 4px 14px rgba(15, 23, 42, .07); }
+.vital header { padding: 13px 16px 11px; }
+.vital-tile { padding: 11px 16px; }
+.vital-tile b { font-size: 19px; letter-spacing: -.015em; }
+.vital-state { font-size: 11px; font-weight: 600; padding: 2px 8px; }
+.vital footer { background: var(--panel); padding: 8px 16px; font-size: 12.5px; }
+:root[data-theme=dark] .vital-logo,
+:root[data-theme=dark] .app-logo {
+  background: var(--surface-2); border-color: var(--line-strong);
+}
+:root[data-theme=dark] .vital:hover { box-shadow: 0 6px 18px rgba(0, 0, 0, .35); }
+
+/* Chat & Logs & Table Density Polish */
+.chat-box { border-radius: 10px; box-shadow: none; }
+.chat-box:focus-within { box-shadow: 0 0 0 3px var(--accent-soft); }
+.msg.user .bubble { border-radius: 10px 10px 3px 10px; }
+.logrow { font-size: 12.5px; padding: 7px 44px 7px 14px; }
+.frow { border-left-width: 3px; }

@@ -1231,7 +1231,11 @@
     const n = Math.max(2, ...b.series.map((s) => s.v.length));
     let lo = Infinity; let hi = -Infinity;
     visible.forEach(({ s }) => s.v.forEach((v) => { if (v !== null && v !== undefined) { lo = Math.min(lo, v); hi = Math.max(hi, v); } }));
-    if (!Number.isFinite(lo)) { el.innerHTML = '<div class="lc-empty muted small">No data in this period</div>'; el.onmousemove = null; el.onmousedown = null; el.onclick = null; return; }
+    if (!Number.isFinite(lo)) {
+      const msg = b.series.length && !visible.length ? 'All series hidden — click a legend item to show' : 'No data in this period';
+      el.innerHTML = `<div class="lc-empty muted small">${msg}</div>`;
+      el.onmousemove = null; el.onmousedown = null; el.onclick = null; return;
+    }
     if (lo > 0) lo = 0;
     if (hi <= lo) hi = lo + 1;
     const rawHi = hi;
@@ -1365,8 +1369,8 @@
   const panelHead = (b, pid, tag = 'h2') => {
     const info = b.description ? `<span class="panel-info" title="${esc(b.description)}">i</span>` : '';
     const acts = pid ? `<div class="panel-actions">
-      ${b.type === 'lines' || b.type === 'gauge' || b.type === 'pie' || b.type === 'bars' ? `<button type="button" class="panel-act" data-action="panel-modal" data-pid="${esc(pid)}" data-tab="view" title="Expand panel">${icon('expand', 13)}</button>` : ''}
-      ${(b.queries && b.queries.length) || b.type === 'lines' || b.type === 'table' ? `<button type="button" class="panel-act" data-action="panel-modal" data-pid="${esc(pid)}" data-tab="inspect" title="Inspect query &amp; data">${icon('code', 13)}</button>` : ''}
+      ${['lines', 'gauge', 'pie', 'bars', 'table'].includes(b.type) ? `<button type="button" class="panel-act" data-action="panel-modal" data-pid="${esc(pid)}" data-tab="view" title="Expand panel">${icon('expand', 13)}</button>` : ''}
+      ${(b.queries && b.queries.length) || b.type === 'lines' || b.type === 'table' || b.type === 'tiles' ? `<button type="button" class="panel-act" data-action="panel-modal" data-pid="${esc(pid)}" data-tab="inspect" title="Inspect query &amp; data">${icon('code', 13)}</button>` : ''}
       ${b.type === 'lines' || b.type === 'table' || b.type === 'bars' || b.type === 'pie' ? `<button type="button" class="panel-act" data-action="panel-csv" data-pid="${esc(pid)}" title="Export CSV">${icon('download', 13)}</button>` : ''}
     </div>` : '';
     return `<div class="panel-head"><div class="panel-title"><${tag} title="${esc(b.title || '')}">${esc(b.title || '')}</${tag}>${info}</div>${acts}</div>`;
@@ -1398,7 +1402,7 @@
 
   const tintIcon = (name, tint, size = 18, cls = '') => `<i class="nav-ico ${cls}" style="--c:var(--cat-${Number(tint) || 1})">${icon(ICONS[name] ? name : 'chart', size)}</i>`;
   const dashTiles = (b, pid = '') => `<div class="card dtiles">
-    ${b.items.length > 1 && b.title ? panelHead(b, pid, 'span') : ''}
+    ${b.items.length > 1 && b.title ? panelHead(b, pid, 'span') : (pid && b.queries && b.queries.length ? `<div class="dtile-float-acts"><button type="button" class="panel-act" data-action="panel-modal" data-pid="${esc(pid)}" data-tab="inspect" title="Inspect query">${icon('code', 13)}</button></div>` : '')}
     <div class="dtiles-row">${b.items.map((t) => `<div class="dtile t-${esc(t.tone)}" title="${esc(t.label)}">
       <span>${esc(t.label)}</span><b>${typeof t.value === 'number' ? esc(fmtUnit(t.value, t.unit)) : esc(t.value)}</b>
       ${t.hint ? `<small>${esc(t.hint)}</small>` : ''}${sparkSvg(t.spark)}</div>`).join('')}</div></div>`;
@@ -1445,7 +1449,7 @@
       const w = b.w || 24;
       const html = b.type === 'tiles' ? dashTiles(b, pid) : b.type === 'gauge' ? dashGauge(b, pid) : b.type === 'bars' ? dashBars(b, pid)
         : b.type === 'pie' ? dashPie(b, pid) : b.type === 'lines' ? appLines(b, `lc${i}`, pid)
-        : `<div class="card dtable">${panelHead(b, pid, 'h2')}${appTable(b, false)}</div>`;
+        : `<div class="card dtable">${panelHead(b, pid, 'h2')}${appTable(b, false, true)}</div>`;
       return `<div class="dcell ${w <= 4 ? 'd2' : w <= 6 ? 'd3' : w <= 8 ? 'd4' : w <= 12 ? 'd6' : 'd12'} dk-${esc(b.type)}" data-panel-title="${esc((b.title || '').toLowerCase())}" style="--gx:${(b.x || 0) + 1};--gw:${w};--gy:${(b.y || 0) + 1};--gh:${b.h || 8}">${html}</div>`;
     }).join('')}</div>`;
   };
@@ -1489,7 +1493,7 @@
     const dlg = document.createElement('dialog');
     dlg.id = 'panel-modal';
     dlg.className = 'panel-modal';
-    const hasChart = b.type === 'lines' || b.type === 'gauge' || b.type === 'pie' || b.type === 'bars';
+    const hasChart = ['lines', 'gauge', 'pie', 'bars', 'table'].includes(b.type);
     const tab = startTab === 'view' && !hasChart ? 'inspect' : startTab;
     const statsHtml = b.type === 'lines' && b.series.length ? `<div class="table-scroll"><table>
       <tr><th>Series</th><th>Min</th><th>Avg</th><th>Max</th><th>Last</th></tr>
@@ -1518,6 +1522,8 @@
           body.innerHTML = dashPie(b);
         } else if (b.type === 'bars') {
           body.innerHTML = dashBars(b);
+        } else if (b.type === 'table') {
+          body.innerHTML = `<div class="dtable pm-table">${appTable(b, false, true)}</div>`;
         }
       } else if (active === 'stats') {
         body.innerHTML = statsHtml || '<p class="muted small">No time-series statistics for this panel.</p>';
@@ -1785,15 +1791,15 @@
   };
   const appCell = (c, r, first, unit) => {
     const v = r[c.key];
-    if (c.kind === 'unit') return `<td class="nowrap" data-v="${Number(v) || 0}">${esc(fmtUnit(v, unit))}</td>`;
+    if (c.kind === 'unit') return `<td class="nowrap num" data-v="${Number(v) || 0}">${esc(fmtUnit(v, unit))}</td>`;
     if (c.kind === 'log') return `<td class="wrap"><div class="logcell">${esc(v || '')}</div></td>`;
     if (c.kind === 'time') return v ? `<td class="nowrap" data-v="${Date.parse(v) || 0}">${agoCell(v)}</td>` : '<td data-v="0">—</td>';
     if (c.kind === 'badge') return `<td>${v && v.text ? `<span class="badge ${esc(v.tone)}">${esc(v.text)}</span>` : ''}</td>`;
-    if (c.kind === 'num') return `<td data-v="${Number(v) || 0}">${typeof v === 'number' ? v.toLocaleString() : esc(v ?? '')}</td>`;
+    if (c.kind === 'num') return `<td class="num" data-v="${Number(v) || 0}">${typeof v === 'number' ? v.toLocaleString() : esc(v ?? '')}</td>`;
     const text = esc(v === 0 ? '0' : v || '—');
     const url = first && !r._detail && safeUrl(r._url);
     const ip = !url && typeof v === 'string' && IPV4.test(v) && !(r._href || '').includes(`ip=${v}`);
-    return `<td class="${c.kind === 'mono' ? 'mono brk' : c.kind === 'wrap' ? 'wrap' : 'nowrap'}">${url ? outLink(url, `${text} ${icon('external', 13)}`)
+    return `<td class="${c.kind === 'mono' ? 'mono brk' : c.kind === 'wrap' ? 'wrap' : 'nowrap'}"${c.kind === 'mono' && v ? ` title="${text}"` : ''}>${url ? outLink(url, `${text} ${icon('external', 13)}`)
       : ip ? `<a class="ip-link" href="#/ip?ip=${encodeURIComponent(v)}" title="Everything known about ${text}">${text}</a>` : text}</td>`;
   };
   const appSegments = (b) => {
@@ -1803,16 +1809,16 @@
       ${total ? `<div class="seg-bar">${b.items.filter((i) => i.value > 0).map((i) => `<span style="flex:${i.value};background:${colour(i)}" title="${esc(i.label)}: ${i.value.toLocaleString()}"></span>`).join('')}</div>` : '<div class="seg-bar empty"></div>'}
       <div class="seg-legend">${b.items.map((i) => `<span><i style="background:${colour(i)}"></i>${esc(i.label)} <b>${i.value.toLocaleString()}</b>${total ? `<small>${sig((i.value / total) * 100)}%</small>` : ''}</span>`).join('')}</div></div>`;
   };
-  const appTable = (b, own = true) => (own ? `<div class="card dtable page-table">${appTable(b, false)}</div>` : appTableInner(b));
-  const appTableInner = (b) => {
+  const appTable = (b, own = true, skipHead = false) => (own ? `<div class="card dtable page-table">${appTableInner(b, false)}</div>` : appTableInner(b, skipHead));
+  const appTableInner = (b, skipHead = false) => {
     const row = (r) => `<tr ${r._href ? `class="clickable" data-href="${esc(r._href)}"`
       : r._detail ? `class="clickable" data-action="row-detail" data-detail="${esc(r._detail)}" data-url="${esc(safeUrl(r._url))}" data-cols="${b.columns.length}"` : ''}>${
       b.columns.map((c, i) => appCell(c, r, i === 0, b.unit)).join('')}</tr>`;
-    return `<div class="section-head app-section"><h2>${esc(b.title)}</h2>${b.note_time ? `<span class="muted small">${esc(b.note_label)} ${fmtTime(b.note_time)}</span>` : ''}</div>
-      ${b.note ? `<p class="muted small app-note">${esc(b.note)}</p>` : ''}
-      ${b.rows.length ? `<div class="card"><div class="table-scroll"><table><tr>${b.columns.map((c) => `<th data-sort="${c.kind === 'num' || c.kind === 'time' || c.kind === 'unit' ? 'num' : 'text'}">${esc(c.label)}</th>`).join('')}</tr>
+    const head = skipHead ? '' : `<div class="section-head app-section"><h2>${esc(b.title)}</h2>${b.note_time ? `<span class="muted small">${esc(b.note_label)} ${fmtTime(b.note_time)}</span>` : ''}</div>`;
+    return `${head}${b.note ? `<p class="muted small app-note">${esc(b.note)}</p>` : ''}
+      ${b.rows.length ? `<div class="card dtable-inner"><div class="table-scroll"><table><tr>${b.columns.map((c) => `<th class="${c.kind === 'num' || c.kind === 'unit' ? 'num' : ''}" data-sort="${c.kind === 'num' || c.kind === 'time' || c.kind === 'unit' ? 'num' : 'text'}">${esc(c.label)}</th>`).join('')}</tr>
         ${b.rows.map(row).join('')}</table></div></div>${b.rows.some((r) => r._detail) ? '<p class="muted small" style="margin:8px 2px 0">Click a row for the details.</p>' : ''}`
-    : `<div class="card card-pad muted">${esc(b.empty)}</div>`}`;
+    : `<div class="card card-pad dtable-empty muted">${esc(b.empty)}</div>`}`;
   };
 
   views.app = async ({ id, sub, params }) => {
