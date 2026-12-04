@@ -433,7 +433,7 @@
             <span class="top-title" id="top-title"></span>
             <span class="spacer"></span>
             <span class="live" title="Lists refresh every 30 seconds"><span class="dot on"></span>Live</span>
-            <a class="btn ghost" href="#/console">${icon('spark')} Ask AI</a>
+            <a class="btn primary sm" href="#/console">${icon('spark', 15)} Ask AI</a>
             <div class="pop-wrap"><button class="btn ghost icon bell" data-action="bell" title="Notifications" aria-label="Notifications">${icon('bell')}<span class="count" data-badge="notifications" hidden></span></button>
               <div class="pop wide" id="bell-pop" hidden></div></div>
             <div class="pop-wrap"><button class="btn ghost icon" data-action="palette" title="Colour palette" aria-label="Colour palette"><span class="swatch-dot"></span></button>
@@ -2658,8 +2658,13 @@ Authorization: Bearer &lt;token&gt;
         <div class="threat-why"><h2>Why</h2>
           ${t.drivers.length ? `<ul>${t.drivers.map((x) => `<li><a href="${esc(x.href)}"><span class="drv-val" style="background:${TONE_COLOR[(x.value >= 85 ? 'critical' : x.value >= 70 ? 'high' : x.value >= 50 ? 'medium' : 'low')]}"></span>${esc(x.text)}</a></li>`).join('')}</ul>`
             : '<p class="muted">Nothing is raising the threat level right now.</p>'}
-          <div class="threat-foot muted small">${(counts.critical || 0)} critical · ${(counts.warn || 0)} need attention · ${(counts.ok || 0)} healthy · ${(d.events_24h || 0).toLocaleString()} events in 24 h
-            ${isAdmin() ? ` · <a href="#/threat-alerts">Email me when this gets worse</a>` : ''}</div></div>
+          <div class="threat-foot">
+            <span class="badge ${counts.critical ? 'critical' : 'low'}">${counts.critical || 0} critical</span>
+            <span class="badge ${counts.warn ? 'high' : 'low'}">${counts.warn || 0} attention</span>
+            <span class="badge ${counts.ok ? 'ok' : 'low'}">${counts.ok || 0} healthy</span>
+            <span class="badge info">${(d.events_24h || 0).toLocaleString()} events (24h)</span>
+            ${isAdmin() ? `<a class="link small" style="margin-left:auto" href="#/threat-alerts">Configure threat alerts →</a>` : ''}
+          </div></div>
       </section>
       <div class="vital-grid">${d.panels.map(vitalPanel).join('')}</div>
       <p class="muted small" style="margin:14px 2px 0">Updated ${fmtTime(d.generated)}.</p>`);
