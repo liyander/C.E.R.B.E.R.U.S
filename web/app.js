@@ -86,6 +86,11 @@
     cpu: 'M7 7h10v10H7zM10 10h4v4h-4zM9 3v4M15 3v4M9 17v4M15 17v4M3 9h4M3 15h4M17 9h4M17 15h4',
     gauge: 'M4 16a8 8 0 1116 0M12 16l4-5M12 16v.5',
     radar: 'M12 12l6.500-6.500M20.500 12A8.500 8.500 0 1112 3.500M16.500 12A4.500 4.500 0 1112 7.500M12 12h.01',
+    expand: 'M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7',
+    code: 'M16 18l6-6-6-6M8 6l-6 6 6 6',
+    left: 'M15 18l-6-6 6-6',
+    right: 'M9 18l6-6-6-6',
+    zoomout: 'M11 18a7 7 0 100-14 7 7 0 000 14zM20 20l-4-4M8 11h6',
   };
   const icon = (name, size = 18) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.700" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${ICONS[name]}"/></svg>`;
 
@@ -600,16 +605,25 @@
         o.has_demo_data || !admin ? '' : '<div style="margin-top:14px"><button class="btn" data-action="demo-load">Load demo data</button></div>', 'check');
     const buckets = sevBuckets(o.hourly || []);
     const html = `<div class="page">
-      <div class="hero">
-        <a class="pill" href="${admin ? '#/providers' : '#/console'}">${ai}</a>
-        <a class="pill" href="#/watch">${o.watch && o.watch.enabled
-          ? `<span class="dot ${o.watch.firing ? 'off' : 'on'}"></span> AI watch on · ${o.watch.firing ? `${o.watch.firing} need${o.watch.firing === 1 ? 's' : ''} attention` : 'all clear'}`
-          : '<span class="dot"></span> AI watch is off'}</a>
-        <h1>Let's get to work.</h1>
-        <form class="ask" data-form="ask">${icon('search', 20)}
-          <input type="text" name="q" placeholder="Ask CERBERUS — e.g. “Show all suspicious activity on sietlms in the last 24 hours”" autocomplete="off" aria-label="Ask CERBERUS"></form>
-      </div>
-      <div class="hero-actions"><button class="btn" data-action="ai-brief" data-kind="overview">${icon('spark', 16)} Brief me on the last 24 hours</button></div>
+      <section class="cmd-hero">
+        <div class="cmd-hero-top">
+          <div class="cmd-hero-title">
+            <h1>Security operations</h1>
+            <p>Live posture across incidents, telemetry, and connected detection engines.</p>
+          </div>
+          <div class="cmd-hero-pills">
+            <a class="pill" href="${admin ? '#/providers' : '#/console'}">${ai}</a>
+            <a class="pill" href="#/watch">${o.watch && o.watch.enabled
+              ? `<span class="dot ${o.watch.firing ? 'off' : 'on'}"></span> AI watch · ${o.watch.firing ? `${o.watch.firing} active` : 'all clear'}`
+              : '<span class="dot"></span> AI watch off'}</a>
+          </div>
+        </div>
+        <div class="cmd-hero-bar">
+          <form class="ask" data-form="ask">${icon('search', 18)}
+            <input type="text" name="q" placeholder="Ask CERBERUS — e.g. “Show all suspicious activity on sietlms in the last 24 hours”" autocomplete="off" aria-label="Ask CERBERUS"></form>
+          <button class="btn primary" data-action="ai-brief" data-kind="overview">${icon('spark', 15)} 24 h AI brief</button>
+        </div>
+      </section>
       <div id="ai-insight"></div>
       <div class="stats">
         <a class="card stat" href="#/assets"><div class="ico">${icon('server', 20)}</div><div><b>${o.assets}</b><span>Assets</span></div></a>
@@ -1181,24 +1195,53 @@
   }
 
   const lineBlocks = new Map();
+  const dashPanels = new Map();
+  const lineHidden = new Map();
   const catColor = (i) => `var(--cat-${(i % 8) + 1})`;
+  const TONE_VAR = { critical: 'var(--bad)', high: 'var(--high)', medium: 'var(--warn)', ok: 'var(--ok)' };
+
+  function gfNavigate(base, change) {
+    const p = new URLSearchParams(location.hash.split('?')[1] || '');
+    if (change.start) p.delete('range');
+    if (change.range) { p.delete('start'); p.delete('end'); }
+    Object.entries(change).forEach(([k, v]) => { if (v === null || v === undefined || v === '') p.delete(k); else p.set(k, v); });
+    const target = `${base}${p.toString() ? `?${p}` : ''}`;
+    if (location.hash === target) route({ soft: true }); else location.hash = target;
+  }
+
+  function seriesStats(vals) {
+    let min = Infinity; let max = -Infinity; let sum = 0; let count = 0; let last = null;
+    for (let i = 0; i < vals.length; i += 1) {
+      const v = vals[i];
+      if (v === null || v === undefined || Number.isNaN(v)) continue;
+      if (v < min) min = v;
+      if (v > max) max = v;
+      sum += v; count += 1; last = v;
+    }
+    return count ? { min, max, avg: sum / count, last, count } : null;
+  }
+
   function drawLines(el) {
-    const b = lineBlocks.get(el.dataset.chart);
+    const id = el.dataset.chart;
+    const b = lineBlocks.get(id);
     if (!b) return;
-    const W = Math.max(260, el.clientWidth); const H = Math.max(140, el.clientHeight || 196); const L = 62; const R = 10; const T = 10; const B = 24;
+    const hidden = lineHidden.get(id) || new Set();
+    const visible = b.series.map((s, k) => ({ s, k })).filter(({ k }) => !hidden.has(k));
+    const W = Math.max(260, el.clientWidth); const H = Math.max(140, el.clientHeight || 196); const L = 62; const R = 12; const T = 10; const B = 24;
     const n = Math.max(2, ...b.series.map((s) => s.v.length));
     let lo = Infinity; let hi = -Infinity;
-    b.series.forEach((s) => s.v.forEach((v) => { if (v !== null) { lo = Math.min(lo, v); hi = Math.max(hi, v); } }));
-    if (!Number.isFinite(lo)) { el.innerHTML = '<div class="lc-empty muted small">No data in this period</div>'; el.onmousemove = null; return; }
+    visible.forEach(({ s }) => s.v.forEach((v) => { if (v !== null && v !== undefined) { lo = Math.min(lo, v); hi = Math.max(hi, v); } }));
+    if (!Number.isFinite(lo)) { el.innerHTML = '<div class="lc-empty muted small">No data in this period</div>'; el.onmousemove = null; el.onmousedown = null; el.onclick = null; return; }
     if (lo > 0) lo = 0;
     if (hi <= lo) hi = lo + 1;
-    hi = lo + (hi - lo) * 1.06;
+    const rawHi = hi;
+    hi = lo + (hi - lo) * 1.08;
     const x = (i) => L + (i / (n - 1)) * (W - L - R);
     const y = (v) => T + (1 - (v - lo) / (hi - lo)) * (H - T - B);
     const path = (s) => {
       let d = ''; let pen = false;
       s.v.forEach((v, i) => {
-        if (v === null) { pen = false; return; }
+        if (v === null || v === undefined) { pen = false; return; }
         const alone = !pen && (i + 1 >= s.v.length || s.v[i + 1] === null);
         d += alone ? `M${(x(i) - 1).toFixed(1)} ${y(v).toFixed(1)}h2` : `${pen ? 'L' : 'M'}${x(i).toFixed(1)} ${y(v).toFixed(1)}`;
         pen = true;
@@ -1207,32 +1250,109 @@
     };
     const span = b.step * (n - 1);
     const when = (ms) => (span > 36 * 3600e3 ? `${new Date(ms).toLocaleDateString([], { month: 'short', day: 'numeric' })} ${clock(ms)}` : clock(ms));
-    const grid = [0, 1 / 3, 2 / 3, 1].map((f) => { const v = lo + ((hi - lo) / 1.06) * f; const yy = y(v).toFixed(1);
+    const grid = [0, 1 / 3, 2 / 3, 1].map((f) => { const v = lo + (rawHi - lo) * f; const yy = y(v).toFixed(1);
       return `<line class="lc-grid" x1="${L}" x2="${W - R}" y1="${yy}" y2="${yy}"/><text class="lc-axis" x="${L - 8}" y="${yy}" dy="4" text-anchor="end">${esc(fmtUnit(v, b.unit))}</text>`; }).join('');
-    const ticks = [0, Math.round((n - 1) / 2), n - 1].map((i, k) => `<text class="lc-axis" x="${x(i).toFixed(1)}" y="${H - 6}" text-anchor="${k === 0 ? 'start' : k === 2 ? 'end' : 'middle'}">${esc(when(b.start + i * b.step))}</text>`).join('');
-    el.innerHTML = `<svg width="${W}" height="${H}" role="img" aria-label="${esc(b.title)}">${grid}${ticks}
-      ${b.fill && b.series[0] ? `<defs><linearGradient id="fade-${el.dataset.chart}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" style="stop-color:${catColor(0)};stop-opacity:.3"/><stop offset="1" style="stop-color:${catColor(0)};stop-opacity:0"/></linearGradient></defs>
-        <path class="lc-area" d="${path(b.series[0])}L${x(b.series[0].v.length - 1).toFixed(1)} ${y(lo).toFixed(1)}L${x(0).toFixed(1)} ${y(lo).toFixed(1)}Z" fill="url(#fade-${el.dataset.chart})"/>` : ''}
-      ${b.series.map((s, i) => `<path class="lc-line" d="${path(s)}" style="stroke:${catColor(i)}"/>`).join('')}
-      <line class="lc-guide" y1="${T}" y2="${H - B}" x1="0" x2="0" visibility="hidden"/></svg><div class="lc-tip" hidden></div>`;
-    const guide = $('.lc-guide', el); const tip = $('.lc-tip', el);
-    el.onmousemove = (e) => {
+    const tickCount = W > 520 ? 5 : 3;
+    const ticks = Array.from({ length: tickCount }, (_, idx) => {
+      const i = Math.round((idx / (tickCount - 1)) * (n - 1));
+      const anchor = idx === 0 ? 'start' : idx === tickCount - 1 ? 'end' : 'middle';
+      return `<text class="lc-axis" x="${x(i).toFixed(1)}" y="${H - 6}" text-anchor="${anchor}">${esc(when(b.start + i * b.step))}</text>`;
+    }).join('');
+    const thresholds = (b.thresholds || []).filter((th) => th.value >= lo && th.value <= hi).map((th) => {
+      const yy = y(th.value).toFixed(1);
+      const col = TONE_VAR[th.tone] || 'var(--warn)';
+      return `<line class="lc-thresh" x1="${L}" x2="${W - R}" y1="${yy}" y2="${yy}" style="stroke:${col}"/>
+        <text class="lc-thresh-lbl" x="${W - R - 2}" y="${Number(yy) - 3}" text-anchor="end" style="fill:${col}">${esc(fmtUnit(th.value, b.unit))}</text>`;
+    }).join('');
+    let shapes = '';
+    if (b.style === 'bars') {
+      const bw = Math.max(2, (W - L - R) / n);
+      const sbw = Math.max(1.5, (bw - 2) / Math.max(1, visible.length));
+      visible.forEach(({ s, k }, vi) => {
+        s.v.forEach((v, i) => {
+          if (v === null || v === undefined || v <= lo) return;
+          const top = y(v); const h = Math.max(1, y(lo) - top);
+          const bx = L + i * bw + vi * sbw;
+          shapes += `<rect class="lc-bar" x="${bx.toFixed(1)}" y="${top.toFixed(1)}" width="${sbw.toFixed(1)}" height="${h.toFixed(1)}" rx="1" style="fill:${catColor(k)}"/>`;
+        });
+      });
+    } else {
+      const fills = b.fill ? visible.slice(0, 3).map(({ s, k }) => {
+        const d = path(s);
+        if (!d) return '';
+        let firstI = 0; let lastI = s.v.length - 1;
+        while (firstI < s.v.length && s.v[firstI] === null) firstI += 1;
+        while (lastI > firstI && s.v[lastI] === null) lastI -= 1;
+        return `<defs><linearGradient id="fade-${id}-${k}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" style="stop-color:${catColor(k)};stop-opacity:.22"/><stop offset="1" style="stop-color:${catColor(k)};stop-opacity:0"/></linearGradient></defs>
+          <path class="lc-area" d="${d}L${x(lastI).toFixed(1)} ${y(lo).toFixed(1)}L${x(firstI).toFixed(1)} ${y(lo).toFixed(1)}Z" fill="url(#fade-${id}-${k})"/>`;
+      }).join('') : '';
+      shapes = fills + visible.map(({ s, k }) => `<path class="lc-line" d="${path(s)}" style="stroke:${catColor(k)}"/>`).join('');
+    }
+    const dots = visible.map(({ k }) => `<circle class="lc-dot" data-k="${k}" r="3.5" cx="0" cy="0" style="fill:${catColor(k)}" visibility="hidden"/>`).join('');
+    el.innerHTML = `<svg width="${W}" height="${H}" role="img" aria-label="${esc(b.title)}">${grid}${ticks}${shapes}${thresholds}
+      <rect class="lc-sel" x="0" y="${T}" width="0" height="${H - T - B}" visibility="hidden"/>
+      <line class="lc-guide" y1="${T}" y2="${H - B}" x1="0" x2="0" visibility="hidden"/>${dots}</svg><div class="lc-tip" hidden></div>`;
+    const guide = $('.lc-guide', el); const tip = $('.lc-tip', el); const sel = $('.lc-sel', el);
+    const dotEls = new Map([...el.querySelectorAll('.lc-dot')].map((d) => [Number(d.dataset.k), d]));
+    const idxAt = (clientX) => {
       const box = el.getBoundingClientRect();
-      const i = Math.max(0, Math.min(n - 1, Math.round(((e.clientX - box.left - L) / (W - L - R)) * (n - 1))));
-      const rows = b.series.map((s, k) => ({ name: s.name, v: s.v[i], k })).filter((r) => r.v !== null && r.v !== undefined).sort((p, q) => q.v - p.v);
+      return Math.max(0, Math.min(n - 1, Math.round(((clientX - box.left - L) / (W - L - R)) * (n - 1))));
+    };
+    const pxAt = (clientX) => Math.max(L, Math.min(W - R, clientX - el.getBoundingClientRect().left));
+    let dragFrom = null;
+    el.classList.toggle('gf-drag', Boolean(b.grafana_zoom));
+    el.classList.toggle('zoomable', Boolean(b.zoom && !b.grafana_zoom));
+    el.onmousedown = b.grafana_zoom ? (e) => {
+      if (e.button !== 0) return;
+      dragFrom = pxAt(e.clientX);
+      e.preventDefault();
+      const onUp = (upEv) => {
+        window.removeEventListener('mouseup', onUp);
+        if (dragFrom === null) return;
+        const to = pxAt(upEv.clientX);
+        const a = Math.min(dragFrom, to); const z = Math.max(dragFrom, to);
+        dragFrom = null;
+        sel.setAttribute('visibility', 'hidden');
+        if (z - a < 8) return;
+        const i0 = Math.max(0, Math.min(n - 1, Math.round(((a - L) / (W - L - R)) * (n - 1))));
+        const i1 = Math.max(i0 + 1, Math.min(n - 1, Math.round(((z - L) / (W - L - R)) * (n - 1))));
+        const startMs = b.start + i0 * b.step;
+        const endMs = Math.min(Date.now(), Math.max(startMs + 60e3, b.start + i1 * b.step));
+        const base = location.hash.split('?')[0];
+        gfNavigate(base, { start: new Date(startMs).toISOString(), end: new Date(endMs).toISOString() });
+      };
+      window.addEventListener('mouseup', onUp);
+    } : null;
+    el.onmousemove = (e) => {
+      const i = idxAt(e.clientX);
+      const px = pxAt(e.clientX);
+      if (dragFrom !== null) {
+        sel.setAttribute('x', Math.min(dragFrom, px));
+        sel.setAttribute('width', Math.abs(px - dragFrom));
+        sel.setAttribute('visibility', 'visible');
+      }
+      const rows = visible.map(({ s, k }) => ({ name: s.name, v: s.v[i], k })).filter((r) => r.v !== null && r.v !== undefined).sort((p, q) => q.v - p.v);
       guide.setAttribute('x1', x(i)); guide.setAttribute('x2', x(i)); guide.setAttribute('visibility', 'visible');
+      dotEls.forEach((d, k) => {
+        const val = b.series[k].v[i];
+        if (val === null || val === undefined) { d.setAttribute('visibility', 'hidden'); }
+        else { d.setAttribute('cx', x(i)); d.setAttribute('cy', y(val)); d.setAttribute('visibility', 'visible'); }
+      });
       tip.innerHTML = `<b>${esc(when(b.start + i * b.step))}</b>${rows.slice(0, 8).map((r) => `<div><i style="background:${catColor(r.k)}"></i><span>${esc(r.name)}</span><strong>${esc(fmtUnit(r.v, b.unit))}</strong></div>`).join('')
         || '<div class="muted">No data</div>'}${rows.length > 8 ? `<div class="muted">and ${rows.length - 8} more</div>` : ''}${
-        b.zoom ? '<div class="tip-hint">Click to see this moment in the Timeline</div>' : ''}`;
+        b.grafana_zoom ? `<div class="tip-hint">${dragFrom !== null ? 'Release to zoom into selection' : 'Drag across chart to zoom time range'}</div>`
+          : b.zoom ? '<div class="tip-hint">Click to see this moment in the Timeline</div>' : ''}`;
       tip.hidden = false;
       const left = x(i) + 14 + tip.offsetWidth > W ? x(i) - 14 - tip.offsetWidth : x(i) + 14;
       tip.style.left = `${Math.max(0, left)}px`;
     };
-    el.onmouseleave = () => { guide.setAttribute('visibility', 'hidden'); tip.hidden = true; };
-    el.classList.toggle('zoomable', Boolean(b.zoom));
-    el.onclick = b.zoom ? (e) => {
-      const box = el.getBoundingClientRect();
-      const i = Math.max(0, Math.min(n - 1, Math.round(((e.clientX - box.left - L) / (W - L - R)) * (n - 1))));
+    el.onmouseleave = () => {
+      guide.setAttribute('visibility', 'hidden');
+      tip.hidden = true;
+      dotEls.forEach((d) => d.setAttribute('visibility', 'hidden'));
+    };
+    el.onclick = b.zoom && !b.grafana_zoom ? (e) => {
+      const i = idxAt(e.clientX);
       const at = b.start + i * b.step;
       const half = Math.max(b.step, 5 * 60e3) / 2;
       openTimeline(at + b.step / 2 - half, Math.min(Date.now(), at + b.step / 2 + half));
@@ -1241,40 +1361,187 @@
   const drawAllLines = () => document.querySelectorAll('.lchart').forEach(drawLines);
   let lineResize;
   window.addEventListener('resize', () => { clearTimeout(lineResize); lineResize = setTimeout(drawAllLines, 150); });
-  const appLines = (b, id) => {
+
+  const panelHead = (b, pid, tag = 'h2') => {
+    const info = b.description ? `<span class="panel-info" title="${esc(b.description)}">i</span>` : '';
+    const acts = pid ? `<div class="panel-actions">
+      ${b.type === 'lines' || b.type === 'gauge' || b.type === 'pie' || b.type === 'bars' ? `<button type="button" class="panel-act" data-action="panel-modal" data-pid="${esc(pid)}" data-tab="view" title="Expand panel">${icon('expand', 13)}</button>` : ''}
+      ${(b.queries && b.queries.length) || b.type === 'lines' || b.type === 'table' ? `<button type="button" class="panel-act" data-action="panel-modal" data-pid="${esc(pid)}" data-tab="inspect" title="Inspect query &amp; data">${icon('code', 13)}</button>` : ''}
+      ${b.type === 'lines' || b.type === 'table' || b.type === 'bars' || b.type === 'pie' ? `<button type="button" class="panel-act" data-action="panel-csv" data-pid="${esc(pid)}" title="Export CSV">${icon('download', 13)}</button>` : ''}
+    </div>` : '';
+    return `<div class="panel-head"><div class="panel-title"><${tag} title="${esc(b.title || '')}">${esc(b.title || '')}</${tag}>${info}</div>${acts}</div>`;
+  };
+
+  const appLines = (b, id, pid = '') => {
     lineBlocks.set(id, b);
-    return `<div class="card card-pad lc-card ${b.wide ? 'wide' : ''}"><h2>${esc(b.title)}</h2><div class="lchart" data-chart="${id}"></div>
-      ${!b.fill && (b.series.length > 1 || (b.series[0] && b.series[0].name !== b.title)) ? `<div class="lc-legend">${b.series.map((s, i) => `<span title="${esc(s.name)}"><i style="background:${catColor(i)}"></i>${esc(s.name)}</span>`).join('')}</div>` : ''}
+    const hidden = lineHidden.get(id) || new Set();
+    const showLegend = b.series.length > 1 || (b.series[0] && b.series[0].name !== b.title) || Boolean(pid);
+    return `<div class="card card-pad lc-card ${b.wide ? 'wide' : ''}">${panelHead(b, pid, 'h2')}<div class="lchart" data-chart="${id}"></div>
+      ${showLegend && b.series.length ? `<div class="lc-legend" data-chart-leg="${id}">${b.series.map((s, i) => {
+        const st = seriesStats(s.v);
+        return `<button type="button" class="lc-leg-btn ${hidden.has(i) ? 'off' : ''}" data-action="lc-toggle" data-chart="${id}" data-idx="${i}" title="Click to isolate · Shift+click to toggle">
+          <i style="background:${catColor(i)}"></i><span>${esc(s.name)}</span>${st ? `<b class="lc-leg-stat">${esc(fmtUnit(st.last, b.unit))}</b>` : ''}</button>`;
+      }).join('')}</div>` : ''}
       ${b.note ? `<p class="muted small" style="margin:8px 0 0">${esc(b.note)}</p>` : ''}</div>`;
   };
 
+  const sparkSvg = (vals) => {
+    if (!vals || vals.length < 3) return '';
+    const W = 120; const H = 26;
+    const min = Math.min(...vals); const max = Math.max(...vals);
+    const span = max - min || 1;
+    const pts = vals.map((v, i) => [(i / (vals.length - 1)) * W, H - 2 - ((v - min) / span) * (H - 5)]);
+    const line = pts.map(([px, py], i) => `${i ? 'L' : 'M'}${px.toFixed(1)} ${py.toFixed(1)}`).join('');
+    const area = `${line}L${W} ${H}L0 ${H}Z`;
+    return `<svg class="spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true"><path class="sp-area" d="${area}"/><path class="sp-line" d="${line}"/></svg>`;
+  };
 
-  const TONE_VAR = { critical: 'var(--bad)', high: 'var(--high)', medium: 'var(--warn)', ok: 'var(--ok)' };
   const tintIcon = (name, tint, size = 18, cls = '') => `<i class="nav-ico ${cls}" style="--c:var(--cat-${Number(tint) || 1})">${icon(ICONS[name] ? name : 'chart', size)}</i>`;
-  const dashTiles = (b) => `<div class="card dtiles">${b.items.map((t) => `<div class="dtile t-${esc(t.tone)}" title="${esc(t.label)}">
-    <span>${esc(t.label)}</span><b>${typeof t.value === 'number' ? esc(fmtUnit(t.value, t.unit)) : esc(t.value)}</b>${t.hint ? `<small>${esc(t.hint)}</small>` : ''}</div>`).join('')}</div>`;
-  const dashGauge = (b) => {
+  const dashTiles = (b, pid = '') => `<div class="card dtiles">
+    ${b.items.length > 1 && b.title ? panelHead(b, pid, 'span') : ''}
+    <div class="dtiles-row">${b.items.map((t) => `<div class="dtile t-${esc(t.tone)}" title="${esc(t.label)}">
+      <span>${esc(t.label)}</span><b>${typeof t.value === 'number' ? esc(fmtUnit(t.value, t.unit)) : esc(t.value)}</b>
+      ${t.hint ? `<small>${esc(t.hint)}</small>` : ''}${sparkSvg(t.spark)}</div>`).join('')}</div></div>`;
+  const dashGauge = (b, pid = '') => {
     const has = typeof b.value === 'number';
     const part = has ? Math.max(0, Math.min(1, (b.value - b.min) / ((b.max - b.min) || 1))) : 0;
-    const arc = 'M12 62A48 48 0 0 1 108 62'; const len = 150.8;
-    return `<div class="card dgauge" title="${esc(b.title)}"><span>${esc(b.title)}</span>
-      <svg viewBox="0 0 120 70" role="img" aria-label="${esc(b.title)}"><path class="dg-track" d="${arc}"/>
+    const arc = 'M14 64A46 46 0 0 1 106 64'; const len = 144.5;
+    return `<div class="card dgauge" title="${esc(b.title)}">${panelHead(b, pid, 'span')}
+      <svg viewBox="0 0 120 76" role="img" aria-label="${esc(b.title)}"><path class="dg-track" d="${arc}"/>
         <path class="dg-fill" d="${arc}" style="stroke:${TONE_VAR[b.tone] || 'var(--accent)'};stroke-dasharray:${(part * len).toFixed(1)} ${len}"/>
-        <text x="60" y="60" text-anchor="middle">${esc(has ? fmtUnit(b.value, b.unit) : 'No data')}</text></svg></div>`;
+        <text x="60" y="58" text-anchor="middle">${esc(has ? fmtUnit(b.value, b.unit) : 'No data')}</text>
+        <text class="dg-minmax" x="14" y="74" text-anchor="start">${esc(fmtUnit(b.min, b.unit))}</text>
+        <text class="dg-minmax" x="106" y="74" text-anchor="end">${esc(fmtUnit(b.max, b.unit))}</text></svg></div>`;
   };
-  const dashBars = (b) => {
+  const dashBars = (b, pid = '') => {
     const max = b.max || Math.max(0, ...b.items.map((i) => i.value)) || 1;
-    return `<div class="card dbars"><span class="dtitle">${esc(b.title)}</span>${b.items.length ? b.items.map((i) => `<div class="dbar">
+    return `<div class="card dbars">${panelHead(b, pid, 'span')}${b.items.length ? b.items.map((i) => `<div class="dbar">
       <div><span>${esc(i.label)}</span><b>${esc(fmtUnit(i.value, b.unit))}</b></div>
       <i><u style="width:${i.value > 0 ? Math.max(2, Math.min(100, (i.value / max) * 100)) : 0}%;background:${i.tone !== 'ok' && TONE_VAR[i.tone] ? TONE_VAR[i.tone] : 'var(--series-1)'}"></u></i></div>`).join('')
     : `<div class="muted small">${esc(b.empty)}</div>`}</div>`;
   };
-  const dashGrid = (blocks) => `<div class="dash-grid">${blocks.map((b, i) => {
-    const w = b.w || 24;
-    const html = b.type === 'tiles' ? dashTiles(b) : b.type === 'gauge' ? dashGauge(b) : b.type === 'bars' ? dashBars(b)
-      : b.type === 'lines' ? appLines(b, `lc${i}`) : `<div class="card dtable">${appTable(b, false)}</div>`;
-    return `<div class="dcell ${w <= 4 ? 'd2' : w <= 6 ? 'd3' : w <= 8 ? 'd4' : w <= 12 ? 'd6' : 'd12'} dk-${esc(b.type)}" style="--gx:${(b.x || 0) + 1};--gw:${w};--gy:${(b.y || 0) + 1};--gh:${b.h || 8}">${html}</div>`;
-  }).join('')}</div>`;
+  const dashPie = (b, pid = '') => {
+    const total = b.items.reduce((s, i) => s + (Number(i.value) || 0), 0);
+    const r = 46; const c = 2 * Math.PI * r;
+    let offset = 0;
+    const slices = total ? b.items.map((item, idx) => {
+      const len = (item.value / total) * c;
+      const out = `<circle cx="60" cy="60" r="${r}" fill="none" stroke="${catColor(idx)}" stroke-width="18" stroke-dasharray="${len.toFixed(2)} ${c.toFixed(2)}" stroke-dashoffset="${(-offset).toFixed(2)}" transform="rotate(-90 60 60)"><title>${esc(item.label)}: ${esc(fmtUnit(item.value, b.unit))} (${sig((item.value / total) * 100)}%)</title></circle>`;
+      offset += len;
+      return out;
+    }).join('') : `<circle cx="60" cy="60" r="${r}" fill="none" stroke="var(--hover)" stroke-width="18"/>`;
+    return `<div class="card dpie">${panelHead(b, pid, 'h2')}
+      ${total ? `<div class="dpie-body"><svg class="dpie-svg" viewBox="0 0 120 120" role="img" aria-label="${esc(b.title)}">${slices}
+          <text x="60" y="58" text-anchor="middle" style="fill:var(--text);font-size:15px;font-weight:700;font-variant-numeric:tabular-nums">${esc(fmtUnit(total, b.unit))}</text>
+          <text x="60" y="72" text-anchor="middle" style="fill:var(--muted);font-size:10px">total</text></svg>
+        <div class="dpie-leg">${b.items.map((it, idx) => `<div class="dpie-row"><i style="background:${catColor(idx)}"></i><span title="${esc(it.label)}">${esc(it.label)}</span><b>${esc(fmtUnit(it.value, b.unit))}</b><small>${sig((it.value / total) * 100)}%</small></div>`).join('')}</div></div>`
+      : `<div class="muted small" style="padding:12px 0">${esc(b.empty || 'No data')}</div>`}</div>`;
+  };
+  const dashGrid = (blocks) => {
+    dashPanels.clear();
+    return `<div class="dash-grid">${blocks.map((b, i) => {
+      const pid = `p${i}`;
+      dashPanels.set(pid, b);
+      const w = b.w || 24;
+      const html = b.type === 'tiles' ? dashTiles(b, pid) : b.type === 'gauge' ? dashGauge(b, pid) : b.type === 'bars' ? dashBars(b, pid)
+        : b.type === 'pie' ? dashPie(b, pid) : b.type === 'lines' ? appLines(b, `lc${i}`, pid)
+        : `<div class="card dtable">${panelHead(b, pid, 'h2')}${appTable(b, false)}</div>`;
+      return `<div class="dcell ${w <= 4 ? 'd2' : w <= 6 ? 'd3' : w <= 8 ? 'd4' : w <= 12 ? 'd6' : 'd12'} dk-${esc(b.type)}" data-panel-title="${esc((b.title || '').toLowerCase())}" style="--gx:${(b.x || 0) + 1};--gw:${w};--gy:${(b.y || 0) + 1};--gh:${b.h || 8}">${html}</div>`;
+    }).join('')}</div>`;
+  };
+
+  function exportPanelCsv(pid) {
+    const b = dashPanels.get(pid);
+    if (!b) return;
+    const csvCell = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const rows = [];
+    if (b.type === 'lines') {
+      rows.push(['Timestamp', ...b.series.map((s) => s.name)].map(csvCell).join(','));
+      const n = Math.max(0, ...b.series.map((s) => s.v.length));
+      for (let i = 0; i < n; i += 1) {
+        const ts = new Date(b.start + i * b.step).toISOString();
+        rows.push([ts, ...b.series.map((s) => s.v[i] ?? '')].map(csvCell).join(','));
+      }
+    } else if (b.type === 'table') {
+      rows.push(b.columns.map((c) => csvCell(c.label || c.key)).join(','));
+      b.rows.forEach((r) => rows.push(b.columns.map((c) => {
+        const v = r[c.key];
+        return csvCell(v && typeof v === 'object' ? v.text : v);
+      }).join(',')));
+    } else if (b.type === 'bars' || b.type === 'pie') {
+      rows.push(['Label', 'Value'].map(csvCell).join(','));
+      (b.items || []).forEach((it) => rows.push([it.label, it.value].map(csvCell).join(',')));
+    }
+    if (!rows.length) return;
+    const blob = new Blob([rows.join('\n')], { type: 'text/csv;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `${(b.title || 'panel').toLowerCase().replace(/[^a-z0-9]+/g, '-')}.csv`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    toast('CSV exported');
+  }
+
+  function openPanelModal(pid, startTab = 'view') {
+    const b = dashPanels.get(pid);
+    if (!b) return;
+    const old = $('#panel-modal'); if (old) old.remove();
+    const dlg = document.createElement('dialog');
+    dlg.id = 'panel-modal';
+    dlg.className = 'panel-modal';
+    const hasChart = b.type === 'lines' || b.type === 'gauge' || b.type === 'pie' || b.type === 'bars';
+    const tab = startTab === 'view' && !hasChart ? 'inspect' : startTab;
+    const statsHtml = b.type === 'lines' && b.series.length ? `<div class="table-scroll"><table>
+      <tr><th>Series</th><th>Min</th><th>Avg</th><th>Max</th><th>Last</th></tr>
+      ${b.series.map((s, i) => {
+        const st = seriesStats(s.v);
+        return `<tr><td><span style="display:inline-flex;align-items:center;gap:7px"><i style="width:9px;height:9px;border-radius:2px;background:${catColor(i)};display:inline-block"></i>${esc(s.name)}</span></td>
+          <td class="mono">${st ? esc(fmtUnit(st.min, b.unit)) : '—'}</td><td class="mono">${st ? esc(fmtUnit(st.avg, b.unit)) : '—'}</td>
+          <td class="mono">${st ? esc(fmtUnit(st.max, b.unit)) : '—'}</td><td class="mono"><b>${st ? esc(fmtUnit(st.last, b.unit)) : '—'}</b></td></tr>`;
+      }).join('')}</table></div>` : '';
+    const queriesHtml = (b.queries || []).length ? b.queries.map((q, idx) => `<div style="margin-bottom:12px">
+      <div class="row" style="justify-content:space-between;margin-bottom:4px"><span class="badge info">${esc(q.ds || 'query')} #${idx + 1}</span>
+        <button type="button" class="btn sm ghost" data-action="copy-text" data-text="${esc(q.expr)}">${icon('copy', 13)} Copy query</button></div>
+      <pre class="pm-query">${esc(q.expr)}</pre></div>`).join('') : '<p class="muted small">No query metadata available for this panel.</p>';
+    const renderTab = (active) => {
+      dlg.querySelectorAll('.pm-tab').forEach((t) => t.classList.toggle('on', t.dataset.pmTab === active));
+      const body = $('.pm-body', dlg);
+      if (active === 'view') {
+        if (b.type === 'lines') {
+          const mid = `modal-${pid}`;
+          lineBlocks.set(mid, { ...b, grafana_zoom: false });
+          body.innerHTML = `<div class="lchart pm-chart" data-chart="${mid}"></div>${statsHtml ? `<div style="margin-top:16px">${statsHtml}</div>` : ''}`;
+          requestAnimationFrame(() => drawLines($('.pm-chart', body)));
+        } else if (b.type === 'gauge') {
+          body.innerHTML = `<div style="max-width:340px;margin:20px auto">${dashGauge(b)}</div>`;
+        } else if (b.type === 'pie') {
+          body.innerHTML = dashPie(b);
+        } else if (b.type === 'bars') {
+          body.innerHTML = dashBars(b);
+        }
+      } else if (active === 'stats') {
+        body.innerHTML = statsHtml || '<p class="muted small">No time-series statistics for this panel.</p>';
+      } else {
+        body.innerHTML = `<h4 style="margin:0 0 8px;font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)">Queries</h4>${queriesHtml}${statsHtml ? `<h4 style="margin:18px 0 8px;font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)">Series summary</h4>${statsHtml}` : ''}`;
+      }
+    };
+    dlg.innerHTML = `<div class="pm-head"><div><h3>${esc(b.title || 'Panel')}</h3>${b.description ? `<p>${esc(b.description)}</p>` : ''}</div>
+        <div class="row">${b.type === 'lines' || b.type === 'table' || b.type === 'bars' || b.type === 'pie' ? `<button type="button" class="btn sm" data-action="panel-csv" data-pid="${esc(pid)}">${icon('download', 14)} Export CSV</button>` : ''}
+          <button type="button" class="btn ghost icon sm" data-pm-close aria-label="Close">${icon('close', 16)}</button></div></div>
+      <div class="pm-tabs">
+        ${hasChart ? '<button type="button" class="pm-tab" data-pm-tab="view">Visualisation</button>' : ''}
+        <button type="button" class="pm-tab" data-pm-tab="inspect">Query &amp; Inspector</button>
+      </div>
+      <div class="pm-body"></div>`;
+    dlg.addEventListener('click', (ev) => {
+      if (ev.target === dlg || ev.target.closest('[data-pm-close]')) { dlg.close(); dlg.remove(); return; }
+      const tb = ev.target.closest('[data-pm-tab]');
+      if (tb) renderTab(tb.dataset.pmTab);
+    });
+    document.body.appendChild(dlg);
+    dlg.showModal();
+    renderTab(tab);
+  }
 
 
   let aiSources = null;
@@ -1705,8 +1972,53 @@
     };
   }
 
+  const GF_REFRESH = [['0', 'Off'], ['10', '10s'], ['30', '30s'], ['60', '1m'], ['300', '5m']];
+  function grafanaChrome(g, base) {
+    if (!g) return '';
+    const refSec = Number(pref.get('gf-refresh', '0')) || 0;
+    const refLabel = (GF_REFRESH.find(([v]) => Number(v) === refSec) || GF_REFRESH[0])[1];
+    const rangeLabel = g.custom
+      ? `${tlWhen(g.start)} – ${clock(g.end)}`
+      : ((g.ranges.find(([k]) => k === g.range) || [])[1] || g.range);
+    const meta = `<div class="gf-meta">
+      ${g.folder ? `<span class="gf-folder">${icon('inbox', 13)} ${esc(g.folder)}</span>` : ''}
+      ${(g.tags || []).slice(0, 5).map((t) => `<span class="gf-tag">${esc(t)}</span>`).join('')}
+    </div>`;
+    const bar = `<div class="gf-bar" data-gf-base="${esc(base)}" data-gf-start="${g.start}" data-gf-end="${g.end}">
+      <div class="gf-bar-left">
+        <div class="gf-search">${icon('search', 14)}<input type="text" id="gf-panel-search" placeholder="Filter panels…" aria-label="Filter panels by title"></div>
+        ${meta}
+      </div>
+      <div class="gf-bar-right">
+        <div class="gf-grp">
+          <button type="button" class="btn icon" data-action="gf-shift" data-dir="-1" title="Shift time range back">${icon('left', 14)}</button>
+          <div class="pop-wrap">
+            <button type="button" class="btn gf-range-btn" data-action="menu" title="Select time range">${icon('clock', 14)}<span>${esc(rangeLabel)}</span>${icon('chevron', 12)}</button>
+            <div class="pop gf-range-pop" hidden>
+              <div class="muted small" style="margin-bottom:6px;font-weight:600;text-transform:uppercase;letter-spacing:.04em;font-size:11px">Quick ranges</div>
+              <div class="gf-range-grid">${g.ranges.map(([k, lbl]) => `<button type="button" class="btn ghost sm ${!g.custom && g.range === k ? 'on' : ''}" data-action="gf-range" data-range="${esc(k)}">${esc(lbl)}</button>`).join('')}</div>
+            </div>
+          </div>
+          <button type="button" class="btn icon" data-action="gf-shift" data-dir="1" title="Shift time range forward">${icon('right', 14)}</button>
+          <button type="button" class="btn icon" data-action="gf-zoomout" title="Zoom out time range (2x)">${icon('zoomout', 14)}</button>
+        </div>
+        <div class="gf-grp">
+          <button type="button" class="btn icon" data-action="gf-refresh-now" title="Refresh dashboard now">${icon('retry', 14)}</button>
+          <div class="pop-wrap">
+            <button type="button" class="btn" data-action="menu" title="Auto-refresh interval">${refSec ? '<span class="gf-ref-dot"></span>' : ''}<span>${esc(refLabel)}</span>${icon('chevron', 12)}</button>
+            <div class="pop menu gf-ref-pop" hidden>${GF_REFRESH.map(([v, lbl]) => `<button type="button" class="menu-item ${Number(v) === refSec ? 'on' : ''}" data-action="gf-refresh-set" data-sec="${v}">${esc(lbl === 'Off' ? 'Auto-refresh off' : `Every ${lbl}`)}</button>`).join('')}</div>
+          </div>
+        </div>
+        <span class="gf-updated" title="Last refreshed">${clock(Date.parse(g.generated) || Date.now())}</span>
+      </div>
+    </div>`;
+    const secs = g.sections && g.sections.length ? `<div class="gf-sections" role="tablist">${g.sections.map((s) => `<a class="gf-sec-tab ${String(s.id) === String(g.active_section) ? 'on' : ''}" href="#" data-action="gf-section" data-section="${esc(s.id)}">${esc(s.label)}</a>`).join('')}</div>` : '';
+    return bar + secs;
+  }
+
   function drawPage(d, params, base, topTitle = '') {
     d = { filters: [], tiles: [], blocks: [], ...d };
+    const gf = grafanaChrome(d.grafana, base);
     const filters = d.filters.length ? `<form class="row app-filters" data-form="app-filter" data-base="${esc(base)}">${d.filters.map((f) => `<label class="fl"><span>${esc(f.label)}</span>${(f.kind === 'select'
       ? `<select name="${esc(f.name)}" style="width:auto" aria-label="${esc(f.label)}" data-change="submit-form">${f.options.map(([v, t]) => `<option value="${esc(v)}" ${v === f.value ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select>`
       : `<input type="text" name="${esc(f.name)}" value="${esc(f.value)}" placeholder="${esc(f.label)}" aria-label="${esc(f.label)}" style="width:${Number(f.width) || 220}px">`)}</label>`).join('')}
@@ -1715,6 +2027,7 @@
     let body = '';
     let run = [];
     lineBlocks.clear();
+    lineHidden.clear();
     let charts = false;
     const flush = () => { if (run.length) { body += `<div class="app-grid ${charts ? 'two' : ''}">${run.join('')}</div>`; run = []; charts = false; } };
     (d.layout === 'grid' ? [] : d.blocks).forEach((b, i) => {
@@ -1734,8 +2047,25 @@
       + (d.action && (!d.action.admin || isAdmin()) ? `<button class="btn" data-action="${esc(d.action.id)}">${icon('retry', 16)} ${esc(d.action.label)}</button>` : '');
     if (d.note) body = `<p class="muted small app-note">${esc(d.note)}</p>` + body;
     const draw = (html) => (d.layout === 'grid' ? html.replace('<div class="page">', '<div class="page wide">') : html);
-    return { html: draw(page(`${d.icon ? tintIcon(d.icon, d.tint, 22, 'big') : ''}${esc(d.title)}`, esc(d.subtitle || ''), open, filters + tiles + body)),
-      mount: () => { if (topTitle) $('#top-title').textContent = topTitle; drawAllLines(); } };
+    return { html: draw(page(`${d.icon ? tintIcon(d.icon, d.tint, 22, 'big') : ''}${esc(d.title)}`, esc(d.subtitle || ''), open, gf + filters + tiles + body)),
+      mount: () => {
+        if (topTitle) $('#top-title').textContent = topTitle;
+        drawAllLines();
+        const search = $('#gf-panel-search');
+        if (search) {
+          search.addEventListener('input', () => {
+            const q = search.value.trim().toLowerCase();
+            document.querySelectorAll('.dash-grid .dcell').forEach((cell) => {
+              cell.classList.toggle('gf-hidden', Boolean(q) && !(cell.dataset.panelTitle || '').includes(q));
+            });
+          });
+        }
+        if (d.grafana) {
+          const sec = Number(pref.get('gf-refresh', '0')) || 0;
+          clearInterval(state.gfTimer);
+          if (sec > 0) state.gfTimer = setInterval(() => { if (!document.hidden && !$('#panel-modal')) route({ soft: true }); }, sec * 1000);
+        }
+      } };
   }
 
 
@@ -2010,23 +2340,69 @@
     const down = h.scrape_targets.filter((t) => !t.up).length + h.http_probes.filter((p) => !p.up).length;
     const slowest = Math.max(0.001, ...h.http_probes.map((p) => p.response_seconds || 0));
     const badge = (up) => (up ? '<span class="badge ok">up</span>' : '<span class="badge critical">down</span>');
-    return page('Infrastructure', 'Live health from Prometheus, read through Grafana. Refreshes every 30 seconds.',
-      `<button class="btn" data-action="ai-brief" data-kind="infrastructure">${icon('spark', 16)} AI health brief</button>`,
-      `<div id="ai-insight"></div><div class="stat-chips" style="margin-top:0"><span class="${down ? 'warn' : ''}"><b>${down ? `${down} down` : 'All up'}</b></span>
-        <span><b>${h.hosts.length}</b> hosts</span><span><b>${h.scrape_targets.length}</b> scrape targets</span><span><b>${h.http_probes.length}</b> web checks</span></div>
-      ${h.hosts.length ? `<div class="host-grid">${h.hosts.map((x) => `<div class="card host">
-        <div class="host-head"><div><b>${esc(bare(x.instance))}</b><small class="mono">${esc(x.instance)}</small></div>${badge(targetUp[x.instance] !== false)}</div>
-        ${meter('CPU', x.cpu_pct)}${meter('Memory', x.mem_pct)}${meter('Disk', x.disk_pct)}
-        <div class="host-foot"><span title="1-minute load compared with the number of CPU cores">Load <b>${x.load1 ?? '—'}</b>${x.cpu_cores ? ` / ${x.cpu_cores} cores` : ''}</span><span>Up <b>${x.uptime_days === undefined ? '—' : `${x.uptime_days} d`}</b></span>
-          <a class="link" href="#/logs?host=${encodeURIComponent(bare(x.instance))}">Logs</a></div></div>`).join('')}</div>` : ''}
+    const isHot = (x) => targetUp[x.instance] === false || (x.cpu_pct || 0) >= 85 || (x.mem_pct || 0) >= 85 || (x.disk_pct || 0) >= 85;
+    const hotCount = h.hosts.filter(isHot).length;
+    const html = page('Infrastructure', 'Live server and probe telemetry from Prometheus via Grafana. Refreshes every 30 seconds.',
+      `<a class="btn" href="#/app/grafana/dashboards">${icon('grid', 15)} Grafana dashboards</a><button class="btn primary" data-action="ai-brief" data-kind="infrastructure">${icon('spark', 15)} AI health brief</button>`,
+      `<div id="ai-insight"></div>
+      <div class="stats app-stats" style="--n:4">
+        <div class="card stat kpi still t-${down ? 'critical' : 'ok'}"><div class="kpi-top"><span>Overall status</span><div class="ico">${icon(down ? 'alert' : 'check', 16)}</div></div><b class="raw stat-text">${down ? `${down} down` : 'All healthy'}</b><small>${h.scrape_targets.length} targets · ${h.http_probes.length} web checks</small></div>
+        <div class="card stat kpi still"><div class="kpi-top"><span>Monitored hosts</span><div class="ico">${icon('server', 16)}</div></div><b>${h.hosts.length}</b><small>${hotCount ? `${hotCount} elevated or down` : 'All within normal thresholds'}</small></div>
+        <div class="card stat kpi still"><div class="kpi-top"><span>Scrape targets</span><div class="ico">${icon('activity', 16)}</div></div><b>${h.scrape_targets.filter((t) => t.up).length} / ${h.scrape_targets.length}</b><small>Prometheus exporters reporting</small></div>
+        <div class="card stat kpi still"><div class="kpi-top"><span>Web checks</span><div class="ico">${icon('globe', 16)}</div></div><b>${h.http_probes.filter((p) => p.up).length} / ${h.http_probes.length}</b><small>Slowest: ${h.http_probes.length ? `${Math.round(slowest * 1000)} ms` : '—'}</small></div>
+      </div>
+      ${h.hosts.length ? `<div class="infra-bar">
+        <div class="chips" id="infra-chips">
+          <button type="button" class="chip on" data-infra-filter="all">All hosts (${h.hosts.length})</button>
+          <button type="button" class="chip" data-infra-filter="hot">Attention (${hotCount})</button>
+          <button type="button" class="chip" data-infra-filter="ok">Healthy (${h.hosts.length - hotCount})</button>
+        </div>
+        <input type="text" id="infra-search" placeholder="Filter hosts by name or IP…" aria-label="Filter hosts">
+      </div>
+      <div class="host-grid">${h.hosts.map((x) => {
+        const label = x.name || bare(x.instance);
+        const hot = isHot(x);
+        return `<div class="card host" data-host-name="${esc(`${label} ${x.instance}`.toLowerCase())}" data-host-state="${hot ? 'hot' : 'ok'}">
+          <div class="host-head"><div><b>${esc(label)}</b><small class="mono">${esc(x.instance)}</small></div>${badge(targetUp[x.instance] !== false)}</div>
+          ${meter('CPU', x.cpu_pct)}${meter('Memory', x.mem_pct)}${meter('Disk', x.disk_pct)}
+          <div class="host-foot"><span title="1-minute load compared with the number of CPU cores">Load <b>${x.load1 ?? '—'}</b>${x.cpu_cores ? ` / ${x.cpu_cores}c` : ''}</span><span>Up <b>${x.uptime_days === undefined ? '—' : `${x.uptime_days}d`}</b></span>
+            <a class="link" href="#/logs?host=${encodeURIComponent(label)}">Logs</a>
+            <a class="link" href="#/console?q=${encodeURIComponent(`Check CPU, memory, disk, and recent errors for ${label} over the last 24 hours.`)}">Ask AI</a></div></div>`;
+      }).join('')}</div>` : ''}
       ${h.http_probes.length ? `<div class="card card-pad"><h2>Web checks</h2><div class="probes">${h.http_probes.map((p) => `<div class="probe">
         <div class="probe-name"><b>${esc(p.job || p.target)}</b><small class="mono">${esc(p.target)}</small></div>
         <div class="probe-bar" title="Response time ${p.response_seconds ?? '—'} s"><span class="${p.up ? '' : 'bad'}" style="width:${Math.max(2, ((p.response_seconds || 0) / slowest) * 100)}%"></span></div>
         <div class="probe-ms">${p.response_seconds === undefined ? '—' : `${Math.round(p.response_seconds * 1000)} ms`}</div>${badge(p.up)}</div>`).join('')}</div></div>` : ''}
       <div class="card"><div class="card-pad" style="padding-bottom:8px"><h2>Scrape targets</h2></div><div class="table-scroll"><table>
-        <tr><th data-sort="text">Job</th><th data-sort="text">Instance</th><th data-sort="num">Status</th></tr>
-        ${h.scrape_targets.map((t) => `<tr><td>${esc(t.job)}</td><td class="mono">${esc(t.instance)}</td><td data-v="${t.up ? 1 : 0}">${badge(t.up)}</td></tr>`).join('')}</table></div></div>
+        <tr><th data-sort="text">Job</th><th data-sort="text">Host</th><th data-sort="text">Instance</th><th data-sort="num">Status</th></tr>
+        ${h.scrape_targets.map((t) => `<tr><td>${esc(t.job)}</td><td>${esc(t.name || '—')}</td><td class="mono">${esc(t.instance)}</td><td data-v="${t.up ? 1 : 0}">${badge(t.up)}</td></tr>`).join('')}</table></div></div>
       ${h.query_errors.length ? `<div class="callout info">Some measurements were unavailable: ${esc(h.query_errors.join('; '))}</div>` : ''}`);
+    return {
+      html,
+      mount: () => {
+        let mode = 'all';
+        const apply = () => {
+          const q = ($('#infra-search')?.value || '').trim().toLowerCase();
+          document.querySelectorAll('.host-grid .host').forEach((card) => {
+            const matchState = mode === 'all' || card.dataset.hostState === mode;
+            const matchText = !q || (card.dataset.hostName || '').includes(q);
+            card.classList.toggle('infra-hidden', !(matchState && matchText));
+          });
+        };
+        const chips = $('#infra-chips');
+        if (chips) {
+          chips.addEventListener('click', (ev) => {
+            const btn = ev.target.closest('[data-infra-filter]');
+            if (!btn) return;
+            mode = btn.dataset.infraFilter;
+            chips.querySelectorAll('.chip').forEach((c) => c.classList.toggle('on', c === btn));
+            apply();
+          });
+        }
+        const search = $('#infra-search');
+        if (search) search.addEventListener('input', apply);
+      },
+    };
   };
 
   const CRIT = [['critical', 'Critical'], ['high', 'High'], ['medium', 'Medium'], ['low', 'Low']];
@@ -3324,6 +3700,60 @@ Authorization: Bearer &lt;token&gt;
       if (!await confirmDialog({ title: 'Rotate the token?', text: 'Grafana and any other sender will be rejected until you paste the new token into them.', ok: 'Rotate', danger: true })) return;
       await api('/integrations/ingest-token/rotate', { method: 'POST' }); toast('Token rotated — update Grafana'); route({ soft: true });
     },
+    'gf-range'(el) {
+      const bar = el.closest('.gf-bar'); if (!bar) return;
+      const pop = el.closest('.pop'); if (pop) pop.hidden = true;
+      gfNavigate(bar.dataset.gfBase, { range: el.dataset.range });
+    },
+    'gf-shift'(el) {
+      const bar = el.closest('.gf-bar'); if (!bar) return;
+      const start = Number(bar.dataset.gfStart); const end = Number(bar.dataset.gfEnd);
+      const half = Math.max(60e3, Math.round((end - start) / 2)) * Number(el.dataset.dir || 1);
+      const nextEnd = Math.min(Date.now(), end + half);
+      const nextStart = nextEnd - (end - start);
+      gfNavigate(bar.dataset.gfBase, { start: new Date(nextStart).toISOString(), end: new Date(nextEnd).toISOString() });
+    },
+    'gf-zoomout'(el) {
+      const bar = el.closest('.gf-bar'); if (!bar) return;
+      const start = Number(bar.dataset.gfStart); const end = Number(bar.dataset.gfEnd);
+      const span = Math.max(60e3, end - start);
+      const mid = (start + end) / 2;
+      const nextEnd = Math.min(Date.now(), mid + span);
+      const nextStart = nextEnd - span * 2;
+      gfNavigate(bar.dataset.gfBase, { start: new Date(nextStart).toISOString(), end: new Date(nextEnd).toISOString() });
+    },
+    'gf-refresh-now'() { route({ soft: true }); },
+    'gf-refresh-set'(el) {
+      pref.set('gf-refresh', el.dataset.sec || '0');
+      const pop = el.closest('.pop'); if (pop) pop.hidden = true;
+      route({ soft: true });
+    },
+    'gf-section'(el, e) {
+      if (e) e.preventDefault();
+      const bar = $('.gf-bar');
+      const base = bar ? bar.dataset.gfBase : location.hash.split('?')[0];
+      gfNavigate(base, { section: el.dataset.section });
+    },
+    'lc-toggle'(el, e) {
+      const cid = el.dataset.chart; const idx = Number(el.dataset.idx);
+      const b = lineBlocks.get(cid); if (!b) return;
+      const hidden = lineHidden.get(cid) || new Set();
+      if (e && (e.shiftKey || e.ctrlKey || e.metaKey)) {
+        if (hidden.has(idx)) hidden.delete(idx); else hidden.add(idx);
+      } else {
+        const others = b.series.map((_, i) => i).filter((i) => i !== idx);
+        const alreadyIsolated = !hidden.has(idx) && others.length > 0 && others.every((i) => hidden.has(i));
+        hidden.clear();
+        if (!alreadyIsolated) others.forEach((i) => hidden.add(i));
+      }
+      lineHidden.set(cid, hidden);
+      const leg = document.querySelector(`[data-chart-leg="${cid}"]`);
+      if (leg) leg.querySelectorAll('.lc-leg-btn').forEach((btn) => btn.classList.toggle('off', hidden.has(Number(btn.dataset.idx))));
+      const chartEl = document.querySelector(`.lchart[data-chart="${cid}"]`);
+      if (chartEl) drawLines(chartEl);
+    },
+    'panel-modal'(el) { openPanelModal(el.dataset.pid, el.dataset.tab || 'view'); },
+    'panel-csv'(el) { exportPanelCsv(el.dataset.pid); },
   };
 
   const forms = {
@@ -3555,7 +3985,7 @@ Authorization: Bearer &lt;token&gt;
     const menuItem = e.target.closest('.menu-item');
     if (menuItem) menuItem.closest('.pop').hidden = true;
     const el = e.target.closest('[data-action]');
-    if (el && actions[el.dataset.action]) { e.preventDefault(); Promise.resolve().then(() => actions[el.dataset.action](el)).catch(fail); return; }
+    if (el && actions[el.dataset.action]) { e.preventDefault(); Promise.resolve().then(() => actions[el.dataset.action](el, e)).catch(fail); return; }
     const th = e.target.closest('th[data-sort]');
     if (th) {
       const index = [...th.parentElement.children].indexOf(th);
@@ -3683,6 +4113,7 @@ Authorization: Bearer &lt;token&gt;
     const view = $('#view');
     const seq = ++renderSeq;
     clearInterval(state.logTimer);
+    clearInterval(state.gfTimer);
     if (!soft) { closeDrawer(); state.insight = null; }
     current = key === 'app' ? state.navKey : key + (id ? '/detail' : '');
     if (!soft) {

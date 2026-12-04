@@ -608,21 +608,34 @@ def gf_home(ctx) -> dict:
     dashboards, d_err = _g(cfg, "/api/search", {"type": "dash-db", "limit": 1000})
     sources, s_err = _g(cfg, "/api/datasources")
     rules, _ = _rules(cfg)
-    firing = sum(1 for r in rules if r["_state"] == "firing")
-    recent = sorted(dashboards or [], key=lambda d: d.get("sortMeta", 0), reverse=True)[:8]
+    firing_rules = [r for r in rules if r["_state"] == "firing"]
+    pending_rules = [r for r in rules if r["_state"] == "pending"]
+    recent = sorted(dashboards or [], key=lambda d: (bool(d.get("isStarred")), d.get("sortMeta", 0)), reverse=True)[:12]
+    folders = sorted({d.get("folderTitle") or "General" for d in dashboards or []})
+    blocks = []
+    if firing_rules:
+        blocks.append(table("Firing alerts", (("name", "Rule", "text"), ("state", "State", "badge"), ("severity", "Severity", "text"),
+                                              ("group", "Group", "text"), ("evaluated", "Last checked", "time")), firing_rules[:10]))
+    if rules:
+        blocks.append(segments("Alert rule posture", [
+            {"label": "Firing", "value": len(firing_rules), "tone": "critical"},
+            {"label": "Pending", "value": len(pending_rules), "tone": "medium"},
+            {"label": "Healthy", "value": max(0, len(rules) - len(firing_rules) - len(pending_rules)), "tone": "ok"},
+        ]))
+    blocks.append(table("Dashboards", (("title", "Dashboard", "text"), ("folder", "Folder", "text"), ("tags", "Tags", "wrap")), [
+        {"title": d.get("title", ""), "folder": d.get("folderTitle") or "General", "tags": ", ".join(d.get("tags") or []),
+         "_href": f"#/app/grafana/d-{d.get('uid', '')}"} for d in recent], note=d_err, empty="No dashboards yet."))
+    blocks.append(table("Data sources", (("name", "Name", "text"), ("type", "Type", "text"), ("url", "Address", "mono"), ("default", "", "badge")), [
+        {"name": s.get("name", ""), "type": s.get("typeName") or s.get("type", ""), "url": s.get("url", ""),
+         "default": badge("default", "info") if s.get("isDefault") else ""}
+        for s in sources or []], note=s_err, empty="No data sources yet."))
     return {
-        "title": "Grafana", "subtitle": "Your Grafana at a glance: dashboards, alerting and the data behind them.",
-        "tiles": [tile("Version", health.get("version", "—")), tile("Dashboards", len(dashboards or []), href="#/app/grafana/dashboards"),
+        "title": "Grafana", "subtitle": "Live dashboards, alert rules, and connected telemetry sources.",
+        "tiles": [tile("Version", health.get("version", "—"), hint=f"{len(folders)} folder{'s' if len(folders) != 1 else ''}"),
+                  tile("Dashboards", len(dashboards or []), href="#/app/grafana/dashboards"),
                   tile("Data sources", len(sources or []), href="#/app/grafana/datasources"),
-                  tile("Alerts firing", firing, "critical" if firing else "ok" if rules else "", hint=f"of {len(rules)} rules", href="#/app/grafana/alert-rules")],
-        "blocks": [
-            table("Dashboards", (("title", "Dashboard", "text"), ("folder", "Folder", "text"), ("tags", "Tags", "text")), [
-                {"title": d.get("title", ""), "folder": d.get("folderTitle") or "General", "tags": ", ".join(d.get("tags") or []),
-                 "_href": f"#/app/grafana/d-{d.get('uid', '')}"} for d in recent], note=d_err, empty="No dashboards yet."),
-            table("Data sources", (("name", "Name", "text"), ("type", "Type", "text"), ("default", "", "badge")), [
-                {"name": s.get("name", ""), "type": s.get("typeName") or s.get("type", ""), "default": badge("default", "info") if s.get("isDefault") else ""}
-                for s in sources or []], note=s_err, empty="No data sources yet."),
-        ]}
+                  tile("Alerts firing", len(firing_rules), "critical" if firing_rules else "ok" if rules else "", hint=f"of {len(rules)} rules", href="#/app/grafana/alert-rules")],
+        "blocks": blocks}
 
 
 def gf_dashboards(ctx) -> dict:
@@ -1089,8 +1102,8 @@ RANGES = (("15m", "Last 15 minutes", 900), ("30m", "Last 30 minutes", 1800), ("1
           ("7d", "Last 7 days", 604800))
 COLOR_TONE = {"red": "critical", "dark-red": "critical", "semi-dark-red": "critical", "orange": "high", "dark-orange": "high",
               "semi-dark-orange": "high", "yellow": "medium", "dark-yellow": "medium", "green": "ok", "dark-green": "ok", "semi-dark-green": "ok"}
-TILE_PANELS, CHART_PANELS = ("stat", "gauge", "singlestat"), ("timeseries", "graph", "state-timeline", "barchart", "status-history")
-MAX_PANELS, MAX_SERIES, CHART_POINTS, LOG_LINES = 40, 12, 110, 40
+TILE_PANELS, CHART_PANELS, PIE_PANELS = ("stat", "gauge", "singlestat"), ("timeseries", "graph", "state-timeline", "barchart", "status-history", "histogram"), ("piechart", "donut")
+MAX_PANELS, MAX_SERIES, CHART_POINTS, LOG_LINES = 48, 12, 110, 60
 ALL = "$__all"
 DASH_ICONS = (("mysql|postgres|mariadb|database|sql|redis|mongo", "database"), ("log|loki", "terminal"),
               ("blackbox|endpoint|uptime|probe|http|website", "globe"), ("node|host|server|linux|system", "cpu"),
@@ -1187,15 +1200,18 @@ def _number(value):
 
 
 def _panel_data(cfg, panel: dict, values: dict, start: int, end: int, step: int) -> dict:
-    """Run one panel's queries. Returns {'series': [...]} or {'logs': [...]}, plus 'error' when a query failed."""
-    kind_of_panel, out = panel.get("type"), {"series": [], "logs": [], "error": ""}
-    instant = kind_of_panel in TILE_PANELS + ("bargauge", "table")
+    """Run one panel's queries. Returns {'series': [...], 'logs': [...], 'queries': [...], 'error': ''}."""
+    kind_of_panel, out = panel.get("type"), {"series": [], "logs": [], "queries": [], "error": ""}
+    stat_spark = kind_of_panel in ("stat", "singlestat") and (panel.get("options") or {}).get("graphMode", "area") != "none"
+    instant = kind_of_panel in ("gauge", "bargauge", "table") + PIE_PANELS or (kind_of_panel in ("stat", "singlestat") and not stat_spark)
+    spark_step = max(step * 4, max(15, (end - start) // 24))
     for target in panel.get("targets") or []:
         expr = target.get("expr") or target.get("query")
         if target.get("hide") or not isinstance(expr, str) or not expr.strip():
             continue
         ds = target.get("datasource") if isinstance(target.get("datasource"), dict) else panel.get("datasource") if isinstance(panel.get("datasource"), dict) else {}
         kind, uid, expr = ds.get("type", "prometheus"), _fill(ds.get("uid"), values), _fill(expr, values)
+        out["queries"].append({"expr": expr, "ds": kind})
         if kind not in ("prometheus", "loki"):
             out["error"] = f"CERBERUS cannot read '{kind}' data sources yet."
             continue
@@ -1209,11 +1225,19 @@ def _panel_data(cfg, panel: dict, values: dict, start: int, end: int, step: int)
             if instant:
                 data = _ds(cfg, kind, uid, "query", {"query": expr, "time": end * 10**9 if kind == "loki" else end})
             else:
-                data = _ds(cfg, kind, uid, "query_range", {"query": expr, "step": step, **(
+                q_step = spark_step if stat_spark else step
+                data = _ds(cfg, kind, uid, "query_range", {"query": expr, "step": q_step, **(
                     {"start": start * 10**9, "end": end * 10**9} if kind == "loki" else {"start": start, "end": end})})
         except grafana.GrafanaError as exc:
-            out["error"] = str(exc)[:240]
-            continue
+            if stat_spark:
+                try:
+                    data = _ds(cfg, kind, uid, "query", {"query": expr, "time": end * 10**9 if kind == "loki" else end})
+                except grafana.GrafanaError as exc2:
+                    out["error"] = str(exc2)[:240]
+                    continue
+            else:
+                out["error"] = str(exc)[:240]
+                continue
         for item in (data or {}).get("result", []) if isinstance((data or {}).get("result"), list) else []:
             if not isinstance(item, dict):
                 continue
@@ -1285,37 +1309,74 @@ def _stat_tile(panel: dict, label: str, value) -> dict:
     return {**tile(label, text if text is not None else ("No data" if value is None else value), tone), "unit": defaults.get("unit") or ""}
 
 
+def _thresholds(defaults: dict) -> list[dict]:
+    steps = []
+    for s in (defaults.get("thresholds") or {}).get("steps") or []:
+        val = _number(s.get("value"))
+        tone = _colour_tone(s.get("color"))
+        if val is not None and tone:
+            steps.append({"value": val, "tone": tone})
+    return steps
+
+
+def _spark(points: list) -> list:
+    vals = [v for _, v in points if v is not None]
+    if len(vals) < 3:
+        return []
+    if len(vals) <= 24:
+        return vals
+    stride = len(vals) / 24
+    return [vals[min(len(vals) - 1, int(i * stride))] for i in range(24)]
+
+
 def _panel_blocks(panel: dict, data: dict, start: int, step: int) -> list[dict]:
     title, kind = _fill(panel.get("title") or "Panel", {}) or "Panel", panel.get("type")
-    unit = ((panel.get("fieldConfig") or {}).get("defaults") or {}).get("unit") or ""
+    defaults = (panel.get("fieldConfig") or {}).get("defaults") or {}
+    custom = defaults.get("custom") or {}
+    unit = defaults.get("unit") or ""
     wide = (panel.get("gridPos") or {}).get("w", 12) >= 20
     series, note = data["series"], data["error"]
+    description = store.text(panel.get("description"), 400)
+    queries = data.get("queries") or []
+    thresholds = _thresholds(defaults)
+    meta = {**({"description": description} if description else {}), **({"queries": queries} if queries else {}), **({"thresholds": thresholds} if thresholds else {})}
     _name_series(series, title)
-    defaults = (panel.get("fieldConfig") or {}).get("defaults") or {}
     if kind == "gauge":
         value = _last(series[0]["points"]) if series else None
-        return [{"type": "gauge", "title": title, "value": value, "unit": unit, "min": _number(defaults.get("min")) or 0,
+        return [{**meta, "type": "gauge", "title": title, "value": value, "unit": unit, "min": _number(defaults.get("min")) or 0,
                  "max": _scale_max(defaults, unit) or 100, "tone": _threshold_tone(defaults, value) if value is not None else "", "note": note}]
+    if kind in PIE_PANELS:
+        items = [{"label": s["name"], "value": _last(s["points"]) or 0, "tone": _threshold_tone(defaults, _last(s["points"]) or 0)}
+                 for s in series[:MAX_SERIES] if (_last(s["points"]) or 0) > 0]
+        items.sort(key=lambda i: i["value"], reverse=True)
+        return [{**meta, "type": "pie", "title": title, "unit": unit, "items": items, "note": note, "empty": note or "No data"}]
     if kind in TILE_PANELS:
         if not series:
-            return [{"type": "tiles", "items": [{**_stat_tile(panel, title, None), "hint": note}]}]
-        return [{"type": "tiles", "items": [_stat_tile(panel, title if len(series) == 1 else f"{title} · {s['name']}", _last(s["points"])) for s in series[:8]]}]
+            return [{**meta, "type": "tiles", "title": title, "items": [{**_stat_tile(panel, title, None), "hint": note}]}]
+        items = []
+        for s in series[:8]:
+            t = _stat_tile(panel, title if len(series) == 1 else f"{title} · {s['name']}", _last(s["points"]))
+            sp = _spark(s["points"])
+            if sp:
+                t["spark"] = sp
+            items.append(t)
+        return [{**meta, "type": "tiles", "title": title, "items": items}]
     if kind == "bargauge":
-        return [{**bars(title, [{"label": s["name"], "value": _last(s["points"]) or 0, "tone": _threshold_tone(defaults, _last(s["points"]) or 0)}
-                                for s in series[:MAX_SERIES]], empty=note or "No data"), "unit": unit, "wide": wide, "max": _scale_max(defaults, unit)}]
+        return [{**meta, **bars(title, [{"label": s["name"], "value": _last(s["points"]) or 0, "tone": _threshold_tone(defaults, _last(s["points"]) or 0)}
+                                        for s in series[:MAX_SERIES]], empty=note or "No data"), "unit": unit, "wide": wide, "max": _scale_max(defaults, unit)}]
     if kind == "logs":
         lines = sorted(data["logs"], key=lambda l: l["ns"], reverse=True)[:LOG_LINES]
         rows = [{"time": stamp(time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(l["ns"] / 1e9)) + "Z"),
                  "source": " · ".join(str(l["labels"][k]) for k in ("host", "service_name") if l["labels"].get(k))[:60] or str(l["labels"].get("job", "")),
                  "line": l["line"][:400], "_detail": l["line"][:4000] if len(l["line"]) > 160 else ""} for l in lines]
-        return [table(title, (("time", "Time", "time"), ("source", "Source", "text"), ("line", "Log line", "log")), rows, note=note,
-                      empty="No log lines in this period.")]
+        return [{**meta, **table(title, (("time", "Time", "time"), ("source", "Source", "text"), ("line", "Log line", "log")), rows, note=note,
+                                 empty="No log lines in this period.")}]
     if kind == "table":
         keys = sorted({k for s in series for k in s["metric"] if k != "__name__"})[:5]
         rows = [{**{k: s["metric"].get(k, "") for k in keys}, "value": _last(s["points"])} for s in series[:50]]
         rows.sort(key=lambda r: r["value"] if r["value"] is not None else float("-inf"), reverse=True)
-        return [{**table(title, [(k, k.replace("_", " ").capitalize(), "mono" if k in ("digest", "instance") else "text") for k in keys] + [("value", "Value", "unit")],
-                         rows, note=note, empty="No data in this period."), "unit": unit}]
+        return [{**meta, **table(title, [(k, k.replace("_", " ").capitalize(), "mono" if k in ("digest", "instance") else "text") for k in keys] + [("value", "Value", "unit")],
+                                 rows, note=note, empty="No data in this period."), "unit": unit}]
     if kind in CHART_PANELS or series:
         ranked = sorted(series, key=lambda s: max((v for _, v in s["points"] if v is not None), default=float("-inf")), reverse=True)
         lines = []
@@ -1327,7 +1388,12 @@ def _panel_blocks(panel: dict, data: dict, start: int, step: int) -> list[dict]:
                     slots[index] = v
             lines.append({"name": s["name"], "v": slots})
         hidden = len(ranked) - len(lines)
-        return [{"type": "lines", "title": title, "unit": unit, "wide": wide, "start": start * 1000, "step": step * 1000, "series": lines, "zoom": True,
+        draw_style = "bars" if kind in ("barchart", "histogram") or custom.get("drawStyle") == "bars" else "line"
+        fill_opacity = custom.get("fillOpacity")
+        stacked = (custom.get("stacking") or {}).get("mode") in ("normal", "percent")
+        return [{**meta, "type": "lines", "title": title, "unit": unit, "wide": wide, "start": start * 1000, "step": step * 1000,
+                 "series": lines, "zoom": True, "grafana_zoom": True, "style": draw_style,
+                 "fill": bool(fill_opacity and fill_opacity > 0) or len(lines) == 1, "stacked": stacked,
                  "note": " · ".join(filter(None, [note, f"Showing the {MAX_SERIES} largest of {len(ranked)} series." if hidden > 0 else ""]))}]
     return []
 
@@ -1373,12 +1439,33 @@ def gf_dashboard(ctx) -> dict:
     values.update({"__interval": f"{step}s", "__rate_interval": f"{max(step + 15, 60)}s", "__range": f"{seconds}s", "__range_s": seconds,
                    "__interval_ms": step * 1000, "__range_ms": seconds * 1000})
     sections = _sections(dash)
-    try:
-        index = min(max(int(q.get("section", 0)), 0), max(len(sections) - 1, 0))
-    except ValueError:
-        index = 0
-    name, panels = sections[index] if sections else ("", [])
-    panels = [p for p in panels if p.get("type") not in ("row", "text", "news", "dashlist")]
+    raw_section = q.get("section", "0" if len(sections) > 1 else "0")
+    if raw_section == "all" and len(sections) > 1:
+        active_section = "all"
+        panels = []
+        y_cursor = 0
+        for _, sec_panels in sections:
+            valid = [p for p in sec_panels if p.get("type") not in ("row", "text", "news", "dashlist")]
+            if not valid:
+                continue
+            min_y = min(((p.get("gridPos") or {}).get("y", 0) for p in valid), default=0)
+            max_bottom = 0
+            for p in valid:
+                gp = dict(p.get("gridPos") or {})
+                rel_y = max(0, gp.get("y", 0) - min_y)
+                h = store.clamp(gp.get("h"), 1, 40, 8)
+                gp["y"] = y_cursor + rel_y
+                panels.append({**p, "gridPos": gp})
+                max_bottom = max(max_bottom, rel_y + h)
+            y_cursor += max_bottom
+    else:
+        try:
+            index = min(max(int(raw_section), 0), max(len(sections) - 1, 0))
+        except ValueError:
+            index = 0
+        active_section = str(index)
+        _, panels = sections[index] if sections else ("", [])
+        panels = [p for p in panels if p.get("type") not in ("row", "text", "news", "dashlist")]
     skipped = max(0, len(panels) - MAX_PANELS)
     panels = panels[:MAX_PANELS]
     with ThreadPoolExecutor(max_workers=8) as pool:
@@ -1393,12 +1480,20 @@ def gf_dashboard(ctx) -> dict:
             blocks.append(block)
     title = dash.get("title") or "Dashboard"
     listed = next((d for d in _dashboard_list(cfg) if d["uid"] == uid), {})
+    sec_list = ([{"id": "all", "label": f"All ({sum(len(s[1]) for s in sections)})"}]
+                + [{"id": str(i), "label": s[0]} for i, s in enumerate(sections)]) if len(sections) > 1 else []
     return {
         "title": title, "label": title, "layout": "grid", "icon": listed.get("icon", "chart"), "tint": listed.get("tint", 1),
-        "subtitle": " · ".join(filter(None, [dash.get("description") or "Drawn here from your Grafana dashboard, with live data.",
+        "subtitle": " · ".join(filter(None, [dash.get("description") or "Live telemetry dashboard rendered from Grafana.",
                                               f"{skipped} more panels are in Grafana" if skipped else ""])),
-        "filters": filters + ([select("section", "Section", str(index), [(str(i), s[0]) for i, s in enumerate(sections)])] if len(sections) > 1 else [])
-        + [w["control"]],
+        "filters": filters,
+        "grafana": {
+            "uid": uid, "range": w["key"], "start": start * 1000, "end": end * 1000, "custom": w["custom"],
+            "ranges": [[k, lbl] for k, lbl, _ in RANGES],
+            "sections": sec_list, "active_section": active_section,
+            "tags": dash.get("tags") or [], "folder": listed.get("folder", "General"),
+            "generated": iso(int(time.time())),
+        },
         "blocks": blocks or [table("Panels", (("title", "Panel", "text"),), [], empty="This dashboard has no panels CERBERUS can draw.")],
     }
 
@@ -1528,7 +1623,7 @@ def digest(page: dict) -> dict:
            "sections": []}
     for b in page.get("blocks", []):
         kind = b.get("type")
-        if kind in ("bars", "segments"):
+        if kind in ("bars", "segments", "pie"):
             out["sections"].append({"title": b.get("title"), "unit": b.get("unit"), "breakdown": [{"name": i["label"], "value": i["value"]} for i in b.get("items", [])[:12]]})
         elif kind == "tiles":
             out["sections"].append({"numbers": [{"what": t["label"], "value": t["value"], "unit": t.get("unit"), "state": t.get("tone")} for t in b.get("items", [])]})
