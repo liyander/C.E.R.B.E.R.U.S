@@ -1552,6 +1552,123 @@ def harness_mcp_delete(server_id: int, user=Admin):
     return {"ok": True}
 
 
+@app.post("/api/v1/harness/runs/stream")
+def harness_run_stream(body: dict = Body(...), user=User):
+    prompt = store.text(body.get("prompt"), 4000)
+    if not prompt:
+        raise HTTPException(422, "Prompt is required")
+    agent_slug = store.text(body.get("agent_slug"), 60) or "orchestrator"
+    skill_slug = store.text(body.get("skill_slug"), 60)
+    tz_offset = int(body.get("tz_offset") or 0)
+    pause_on_proposal = bool(body.get("pause_on_proposal", False))
+
+    def gen():
+        try:
+            with db() as conn:
+                for ev in harness.execute_run_stream(
+                    conn, prompt=prompt, actor=user["username"], agent_slug=agent_slug,
+                    skill_slug=skill_slug, trigger_source="harness-live", tz_minutes=tz_offset,
+                    pause_on_proposal=pause_on_proposal,
+                ):
+                    yield f"data: {json.dumps(ev, default=str)}\n\n"
+        except Exception as exc:
+            yield f"data: {json.dumps({'type': 'error', 'error': str(exc)[:400]})}\n\n"
+
+    return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+
+
+@app.post("/api/v1/harness/runs/{run_id}/resume")
+def harness_run_resume(run_id: str, body: dict = Body(default={}), user=User):
+    try:
+        with db() as conn:
+            return harness.resume_run(conn, run_id, user["username"], str(body.get("guidance") or ""))
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ai.AIError as exc:
+        raise HTTPException(UPSTREAM_FAILED, str(exc)) from exc
+
+
+@app.post("/api/v1/harness/runs/{run_id}/guide")
+def harness_run_guide(run_id: str, body: dict = Body(...), user=User):
+    harness.inject_guidance(run_id, str(body.get("guidance") or ""))
+    return {"ok": True}
+
+
+@app.get("/api/v1/harness/skills/{slug}/export")
+def harness_skill_export(slug: str, user=User):
+    with db() as conn:
+        sk = next((s for s in harness.list_skills(conn) if s["slug"] == slug), None)
+    if not sk:
+        raise HTTPException(404, "Skill not found")
+    return {"slug": slug, "markdown": harness.export_skill_md(sk)}
+
+
+@app.post("/api/v1/harness/skills/import")
+def harness_skill_import(body: dict = Body(...), user=Admin):
+    try:
+        with db() as conn:
+            return harness.import_skill_md(conn, str(body.get("markdown") or ""), user["username"])
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.post("/api/v1/harness/memory")
+def harness_memory_save(body: dict = Body(...), user=User):
+    try:
+        with db() as conn:
+            return harness.save_memory(conn, body, user["username"])
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.delete("/api/v1/harness/memory/{memory_id}")
+def harness_memory_delete(memory_id: int, user=User):
+    with db() as conn:
+        if not harness.delete_memory(conn, memory_id, user["username"]):
+            raise HTTPException(404, "Memory not found")
+    return {"ok": True}
+
+
+@app.post("/api/v1/harness/triggers")
+def harness_trigger_save(body: dict = Body(...), user=Admin):
+    with db() as conn:
+        return harness.save_trigger(conn, body, user["username"])
+
+
+@app.delete("/api/v1/harness/triggers/{trigger_id}")
+def harness_trigger_delete(trigger_id: int, user=Admin):
+    with db() as conn:
+        if not harness.delete_trigger(conn, trigger_id, user["username"]):
+            raise HTTPException(404, "Trigger not found")
+    return {"ok": True}
+
+
+@app.post("/api/v1/harness/triggers/{trigger_id}/run")
+def harness_trigger_run(trigger_id: int, user=User):
+    try:
+        with db() as conn:
+            return harness.run_trigger(conn, trigger_id, user["username"])
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ai.AIError as exc:
+        raise HTTPException(UPSTREAM_FAILED, str(exc)) from exc
+
+
+@app.post("/api/v1/harness/pipelines/{slug}/run")
+def harness_pipeline_run(slug: str, body: dict = Body(...), user=User):
+    prompt = store.text(body.get("prompt"), 4000)
+    if not prompt:
+        raise HTTPException(422, "Prompt is required")
+    tz_offset = int(body.get("tz_offset") or 0)
+    try:
+        with db() as conn:
+            return harness.execute_pipeline(conn, slug, prompt, user["username"], tz_offset)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ai.AIError as exc:
+        raise HTTPException(UPSTREAM_FAILED, str(exc)) from exc
+
+
 app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
 
 

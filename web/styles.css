@@ -1643,3 +1643,13 @@ dialog.modal input[type=text] { margin-bottom: 16px; }
   .wf-bar, .wf-ms { display: none; }
   .wf-io { grid-template-columns: 1fr; }
 }
+
+/* DAG Pipeline Visual Flow & Live Streaming Trace */
+.dag-flow { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 14px 20px; border-top: 1px solid var(--line); background: var(--surface-2); }
+.dag-node { padding: 8px 12px; border-radius: 8px; background: var(--surface); border: 1px solid var(--line-strong); display: flex; flex-direction: column; gap: 2px; min-width: 140px; }
+.dag-node.dag-par { border-color: var(--accent-line); background: color-mix(in srgb, var(--accent-soft) 45%, var(--surface)); }
+.dag-node b { font-size: 13px; }
+.dag-node small { font-size: 11.5px; color: var(--muted); font-family: var(--mono); }
+.dag-arr { color: var(--muted); font-weight: 700; }
+.live-trace-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 10px 14px; border-radius: 8px; background: var(--surface-2); border: 1px solid var(--line); }
+.live-trace-head .spacer { flex: 1; }

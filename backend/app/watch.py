@@ -384,8 +384,8 @@ def _tick() -> None:
 def _loop() -> None:
     while True:
         time.sleep(POLL_SECONDS)
-        from . import alerting, backups, dashboard, detections, login_detection, patches, predict, reports, triage
-        for job in (backups.tick, wazuh.tick, detections.tick, login_detection.tick, predict.tick, triage.tick, alerting.tick, dashboard.tick, patches.tick, reports.tick, _tick):
+        from . import alerting, backups, dashboard, detections, harness, login_detection, patches, predict, reports, triage
+        for job in (backups.tick, wazuh.tick, detections.tick, login_detection.tick, predict.tick, triage.tick, alerting.tick, dashboard.tick, patches.tick, reports.tick, harness.tick_triggers, _tick):
             try:
                 job()
             except Exception:
