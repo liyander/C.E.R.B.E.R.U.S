@@ -1805,19 +1805,26 @@ def execute_swarm_stream(
     seq = 0
     board_posts: list[dict] = []
 
-    def _run_worker(job: dict) -> dict:
+    def _run_worker(idx: int, job: dict) -> dict:
         t0 = time.monotonic()
         with _db.connect() as sub_conn:
+            # Rotate each swarm worker onto a distinct provider/model (with the rest as automatic fallback)
+            base_pool = list(providers_override) if providers_override else resolve_providers(sub_conn, get_agent(sub_conn, job["agent_slug"]))
+            if len(base_pool) > 1:
+                rot = (idx + 1) % len(base_pool)
+                worker_provs = base_pool[rot:] + base_pool[:rot]
+            else:
+                worker_provs = base_pool
             sub_run = execute_run(
                 sub_conn, prompt=job["prompt"], actor=actor, agent_slug=job["agent_slug"],
                 trigger_source="swarm-worker", tz_minutes=tz_minutes, parent_run_id=parent_id,
-                depth=1, allow_subagents=allow_subagents, max_depth=2, providers_override=providers_override,
+                depth=1, allow_subagents=allow_subagents, max_depth=2, providers_override=worker_provs,
             )
         return {"job": job, "run": sub_run, "latency_ms": int((time.monotonic() - t0) * 1000)}
 
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(5, len(jobs))) as pool:
-            futs = [pool.submit(_run_worker, j) for j in jobs]
+            futs = [pool.submit(_run_worker, idx, j) for idx, j in enumerate(jobs)]
             for fut in concurrent.futures.as_completed(futs):
                 res = fut.result()
                 r = res["run"] or {}
@@ -1987,9 +1994,13 @@ def execute_loop_stream(
                 "tool_calls": sub_run.get("tool_calls", 0),
             }
 
+            # Prefer a different provider/model for the independent Critic than the Actor
+            critic_provs = resolve_providers(conn, get_agent(conn, critic_slug))
+            if len(critic_provs) > 1 and critic_provs[0]["id"] == providers[0]["id"] and critic_provs[0].get("model") == providers[0].get("model"):
+                critic_provs = critic_provs[1:] + critic_provs[:1]
             crit = evaluate_output_with_critic(
                 conn, task=prompt, candidate_reply=best_reply, actor=actor,
-                critic_slug=critic_slug, run_id=parent_id,
+                critic_slug=critic_slug, run_id=parent_id, providers_override=critic_provs,
             )
             passed = crit["verdict"] == "PASS" or crit["score"] >= min_score
             seq += 1

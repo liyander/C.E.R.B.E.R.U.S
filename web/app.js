@@ -4647,28 +4647,38 @@ Authorization: Bearer &lt;token&gt;
       const dec = new TextDecoder();
       let buf = '';
       let doneSess = null;
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buf += dec.decode(value, { stream: true });
-        const parts = buf.split('\n\n');
-        buf = parts.pop() || '';
-        for (const chunk of parts) {
-          const line = chunk.trim();
-          if (!line.startsWith('data:')) continue;
-          const ev = JSON.parse(line.slice(5).trim());
-          if (ev.type === 'session_start') {
-            const idEl = $('#cl-id'); if (idEl) idEl.textContent = ev.session_id;
-          } else if (ev.type === 'phase') {
-            const pEl = $('#cl-phase'); if (pEl) pEl.textContent = ev.label || ev.phase;
-          } else if (ev.type === 'message') {
-            const feed = $('#cl-feed'); if (feed) feed.insertAdjacentHTML('beforeend', councilMsgCard(ev));
-          } else if (ev.type === 'plan_ready' || ev.type === 'final') {
-            doneSess = ev.session;
-          } else if (ev.type === 'error') {
-            throw new Error(ev.error);
+      let startedId = '';
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buf += dec.decode(value, { stream: true });
+          const parts = buf.split('\n\n');
+          buf = parts.pop() || '';
+          for (const chunk of parts) {
+            const line = chunk.trim();
+            if (!line.startsWith('data:')) continue;
+            const ev = JSON.parse(line.slice(5).trim());
+            if (ev.type === 'session_start') {
+              startedId = ev.session_id;
+              const idEl = $('#cl-id'); if (idEl) idEl.textContent = ev.session_id;
+            } else if (ev.type === 'phase') {
+              const pEl = $('#cl-phase'); if (pEl) pEl.textContent = ev.label || ev.phase;
+            } else if (ev.type === 'message') {
+              const feed = $('#cl-feed'); if (feed) feed.insertAdjacentHTML('beforeend', councilMsgCard(ev));
+            } else if (ev.type === 'plan_ready' || ev.type === 'final') {
+              doneSess = ev.session;
+            } else if (ev.type === 'error') {
+              throw new Error(ev.error);
+            }
           }
         }
+      } catch (err) {
+        if (startedId) {
+          location.hash = `#/council/${encodeURIComponent(startedId)}`;
+          return;
+        }
+        throw err;
       }
       if (doneSess) {
         toast(doneSess.status === 'awaiting_approval' ? `Council plan ready — review & execute ${doneSess.id}` : `Council session ${doneSess.id} completed`);

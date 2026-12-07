@@ -126,6 +126,7 @@ SUGGESTED_MODELS: dict[str, list[str]] = {
     "gemini": ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.0-flash"],
     "groq": ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "mixtral-8x7b-32768"],
     "openrouter": ["anthropic/claude-3.7-sonnet", "openai/gpt-4o-mini", "google/gemini-2.5-flash", "meta-llama/llama-3.3-70b-instruct"],
+    "nvidia": ["nvidia/nemotron-3.5-super-vl-120b-a12b", "openai/gpt-oss-20b", "meta/llama-3.3-70b-instruct", "qwen/qwen2.5-72b-instruct"],
     "ollama": ["llama3.1:8b", "qwen2.5:14b", "qwen2.5:32b", "deepseek-r1:14b"],
     "openai_compat": [],
 }
@@ -253,6 +254,35 @@ def save_member(conn, slug: str, data: dict) -> dict:
     return get_member(conn, slug)
 
 
+def diversified_model_pool(conn) -> list[dict]:
+    """Return an ordered pool of distinct (provider, model) entries for multi-model diversity.
+
+    Uses all configured providers first (different providers AND same-provider different models).
+    If only a single provider is configured, expands using different suggested models on that same provider.
+    """
+    raw_providers = _load_providers_raw(conn)
+    if not raw_providers:
+        return []
+    pool: list[dict] = []
+    seen: set[tuple[int, str]] = set()
+    for p in raw_providers:
+        key = (p["id"], p.get("model", ""))
+        if key not in seen:
+            seen.add(key)
+            pool.append({**p})
+    # If only 1 configured provider entry exists, add same-provider alternative models
+    if len(pool) == 1:
+        cat = provider_catalog(conn)
+        if cat:
+            base = pool[0]
+            for alt in (cat[0].get("suggested_models") or [])[1:5]:
+                key = (base["id"], alt)
+                if key not in seen:
+                    seen.add(key)
+                    pool.append({**base, "model": alt})
+    return pool
+
+
 def resolve_member_chain(
     conn,
     member: dict | None,
@@ -261,18 +291,20 @@ def resolve_member_chain(
     recommended_model: str = "",
     routing_mode: str = "council_decides",
     extra_fallbacks: list[dict] | None = None,
+    slot_index: int | None = None,
 ) -> list[dict]:
     """Build ordered [primary, fallback1, fallback2, ...] provider dicts with per-entry model names.
 
     Supports:
-    - Different models from the SAME provider (e.g. provider #1 + gpt-4o -> provider #1 + gpt-4o-mini)
-    - Different models from DIFFERENT providers (e.g. provider #1 + gpt-4o -> provider #2 + gemini-2.5-flash)
-    - Council-decided model routing vs. User-pinned member configuration.
+    - Different models from the SAME provider (e.g. provider #1 + model A -> provider #1 + model B)
+    - Different models from DIFFERENT providers (e.g. provider #1 -> provider #2 -> provider #3)
+    - Automatic round-robin diversification via slot_index when seats are unpinned so every agent uses a distinct model.
     """
     raw_providers = _load_providers_raw(conn)
     if not raw_providers:
         return []
     by_id = {p["id"]: p for p in raw_providers}
+    pool = diversified_model_pool(conn)
     default_prov = raw_providers[0]
 
     chain: list[dict] = []
@@ -295,21 +327,26 @@ def resolve_member_chain(
     if member and (member.get("provider_id") or member.get("model_name")):
         push(member.get("provider_id"), member.get("model_name", ""))
 
-    # 3. If user_pinned and Orchestrator also had a recommendation, keep it as secondary
+    # 3. If no explicit primary yet and slot_index is given, assign a distinct model from the diversified pool!
+    if not chain and slot_index is not None and pool:
+        picked = pool[slot_index % len(pool)]
+        push(picked["id"], picked.get("model", ""))
+
+    # 4. If user_pinned and Orchestrator also had a recommendation, keep it as secondary
     if routing_mode != "council_decides" and (recommended_provider_id or recommended_model):
         push(recommended_provider_id, recommended_model)
 
-    # 4. Member's explicit fallback chain (same-provider different models or different providers)
+    # 5. Member's explicit fallback chain (same-provider different models or different providers)
     if member:
         for fb in (member.get("fallback_chain") or []):
             push(fb.get("provider_id"), fb.get("model") or fb.get("model_name") or "")
 
-    # 5. Any session-level extra fallbacks
+    # 6. Any session-level extra fallbacks
     for fb in (extra_fallbacks or []):
         push(fb.get("provider_id"), fb.get("model") or fb.get("model_name") or "")
 
-    # 6. Always append remaining configured providers as final automatic failover safety net
-    for p in raw_providers:
+    # 7. Append remaining diversified pool entries as automatic failover safety net
+    for p in pool:
         push(p["id"], p.get("model", ""))
 
     return chain
@@ -519,9 +556,10 @@ def _normalize_plan(raw_plan: dict | None, task: str, members: list[dict], skill
             })
 
     if not assignments:
-        # Deterministic fallback plan using enabled specialist members
+        # Deterministic fallback plan using enabled specialist members with diversified models
         chosen = non_orch[:2] if len(non_orch) >= 2 else non_orch[:1]
         for idx, m in enumerate(chosen):
+            p_pick = providers[(idx + 1) % len(providers)] if providers else None
             assignments.append({
                 "subtask_id": f"T{idx + 1}",
                 "title": f"{m['name']} investigation",
@@ -530,11 +568,38 @@ def _normalize_plan(raw_plan: dict | None, task: str, members: list[dict], skill
                 "agent_slug": m["agent_slug"],
                 "skill_slug": "",
                 "prompt": f"From your specialty ({m['specialty']}), investigate the following task with primary evidence:\n{task}",
-                "recommended_provider_id": m.get("provider_id"),
-                "recommended_model": m.get("model_name", ""),
-                "rationale": "Default specialist assignment based on council member capabilities.",
+                "recommended_provider_id": m.get("provider_id") or (p_pick["id"] if p_pick else None),
+                "recommended_model": m.get("model_name") or (p_pick["model"] if p_pick else ""),
+                "rationale": "Default specialist assignment with diverse provider/model routing.",
                 "parallel_group": "wave-1",
             })
+
+    # Enforce model diversity when multiple providers/models exist so subtasks don't all hit the exact same model
+    if len(assignments) > 1 and providers:
+        # Build flat list of distinct (provider_id, model) options
+        diverse_opts: list[tuple[int, str]] = []
+        seen_opt: set[tuple[int, str]] = set()
+        for p in providers:
+            key = (p["id"], p["model"])
+            if key not in seen_opt:
+                seen_opt.add(key)
+                diverse_opts.append(key)
+        if len(diverse_opts) == 1 and providers[0].get("suggested_models"):
+            pid0 = providers[0]["id"]
+            for sm in providers[0]["suggested_models"]:
+                if (pid0, sm) not in seen_opt:
+                    seen_opt.add((pid0, sm))
+                    diverse_opts.append((pid0, sm))
+        if len(diverse_opts) > 1:
+            used_pairs: set[tuple[int | None, str]] = set()
+            for idx, a in enumerate(assignments):
+                pair = (a.get("recommended_provider_id"), a.get("recommended_model") or "")
+                if not pair[0] or pair in used_pairs:
+                    # Pick an unused (provider_id, model) from diverse_opts
+                    pick = next((o for o in diverse_opts if o not in used_pairs), diverse_opts[idx % len(diverse_opts)])
+                    a["recommended_provider_id"], a["recommended_model"] = pick
+                    pair = pick
+                used_pairs.add(pair)
 
     return {
         "decision_summary": store.text(
@@ -593,7 +658,7 @@ def _execute_plan_core(
 
     exec_results: list[dict] = []
 
-    def _run_one(assign: dict) -> dict:
+    def _run_one(assign_idx: int, assign: dict) -> dict:
         m = member_by_slug.get(assign["assigned_member"])
         t0 = time.monotonic()
         with db.connect() as sub_conn:
@@ -603,6 +668,7 @@ def _execute_plan_core(
                 recommended_provider_id=assign.get("recommended_provider_id"),
                 recommended_model=assign.get("recommended_model", ""),
                 routing_mode=routing_mode,
+                slot_index=assign_idx + 1,
             )
             aslug = assign.get("agent_slug") or (m["agent_slug"] if m else "orchestrator")
             if enable_swarm:
@@ -649,13 +715,16 @@ def _execute_plan_core(
             "latency_ms": int((time.monotonic() - t0) * 1000),
         }
 
+    flat_idx = 0
     for wave_name, wave_items in waves:
-        if len(wave_items) == 1:
-            batch = [_run_one(wave_items[0])]
+        indexed_items = [(flat_idx + i, it) for i, it in enumerate(wave_items)]
+        flat_idx += len(wave_items)
+        if len(indexed_items) == 1:
+            batch = [_run_one(indexed_items[0][0], indexed_items[0][1])]
         else:
             batch = []
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(wave_items))) as pool:
-                futs = [pool.submit(_run_one, item) for item in wave_items]
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(indexed_items))) as pool:
+                futs = [pool.submit(_run_one, idx, item) for idx, item in indexed_items]
                 for fut in concurrent.futures.as_completed(futs):
                     batch.append(fut.result())
 
@@ -748,7 +817,7 @@ def _execute_plan_core(
         for lround in range(1, max_loop_rounds + 1):
             yield {"type": "phase", "phase": "critic", "label": f"Agent-in-Loop Critic verifying synthesis (round {lround}/{max_loop_rounds})…"}
             critic_member = member_by_slug.get("triage") or orchestrator
-            critic_chain = resolve_member_chain(conn, critic_member, routing_mode=routing_mode)
+            critic_chain = resolve_member_chain(conn, critic_member, routing_mode=routing_mode, slot_index=lround + 2)
             crit = harness.evaluate_output_with_critic(
                 conn,
                 task=session["task"],
@@ -892,10 +961,10 @@ def run_council_stream(
         mem_hint = "\n".join(f"- [{m['scope']}] {m['content']}" for m in memories[:5]) or "None"
         roster_desc = "\n".join(f"- {m['slug']} ({m['name']}): {m['specialty']}" for m in specialists)
 
-        def _deliberate(member: dict) -> dict:
+        def _deliberate(slot: int, member: dict) -> dict:
             t0 = time.monotonic()
             with db.connect() as sub_conn:
-                chain = resolve_member_chain(sub_conn, member, routing_mode=routing_mode)
+                chain = resolve_member_chain(sub_conn, member, routing_mode=routing_mode, slot_index=slot)
                 content, pname, mname, fb_used, fb_note = _council_chat(
                     sub_conn,
                     chain,
@@ -933,7 +1002,7 @@ def run_council_stream(
 
         discussions: list[dict] = []
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(specialists))) as pool:
-            futs = [pool.submit(_deliberate, m) for m in specialists]
+            futs = [pool.submit(_deliberate, idx + 1, m) for idx, m in enumerate(specialists)]
             for fut in concurrent.futures.as_completed(futs):
                 res = fut.result()
                 discussions.append(res)
@@ -974,7 +1043,8 @@ def run_council_stream(
                     "content": (
                         "You are the CERBERUS AI SOC Council Orchestrator.\n"
                         "Based on the agents' discussion, make the FINAL binding decision on who does which subtask, which Harness skill they use, "
-                        "and which provider_id + model best fits each subtask (you may assign different models from the same provider OR different providers).\n"
+                        "and which provider_id + model best fits each subtask.\n"
+                        "MODEL DIVERSITY RULE: Assign a DIFFERENT provider_id/model to each subtask (using different providers OR different models from the same provider from Available Providers & Models) — do NOT repeat the exact same model for every subtask.\n"
                         f"Routing mode: {routing_mode}.\n"
                         f"Available Members:\n{roster_desc}\n"
                         f"Available Harness Skills: {skill_menu}\n"

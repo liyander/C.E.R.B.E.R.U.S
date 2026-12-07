@@ -33,9 +33,18 @@ async def lifespan(app: FastAPI):
     yield
 
 
+class SafeGZipMiddleware(GZipMiddleware):
+    """Compress normal JSON/JS/CSS responses while leaving SSE /stream endpoints raw and unbuffered."""
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http" and "/stream" in (scope.get("path") or ""):
+            await self.app(scope, receive, send)
+            return
+        await super().__call__(scope, receive, send)
+
+
 app = FastAPI(title="CERBERUS", version=VERSION, lifespan=lifespan,
               docs_url=None, redoc_url=None, openapi_url=None)
-app.add_middleware(GZipMiddleware, minimum_size=800)
+app.add_middleware(SafeGZipMiddleware, minimum_size=800)
 app.include_router(accounts.router)
 User = Depends(auth.current_user)
 Admin = Depends(auth.require_admin)
@@ -1580,7 +1589,7 @@ def harness_run_stream(body: dict = Body(...), user=User):
         except Exception as exc:
             yield f"data: {json.dumps({'type': 'error', 'error': str(exc)[:400]})}\n\n"
 
-    return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+    return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 @app.post("/api/v1/harness/swarm/stream")
@@ -1605,7 +1614,7 @@ def harness_swarm_stream(body: dict = Body(...), user=User):
         except Exception as exc:
             yield f"data: {json.dumps({'type': 'error', 'error': str(exc)[:400]})}\n\n"
 
-    return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+    return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 @app.post("/api/v1/harness/loop/stream")
@@ -1632,7 +1641,7 @@ def harness_loop_stream(body: dict = Body(...), user=User):
         except Exception as exc:
             yield f"data: {json.dumps({'type': 'error', 'error': str(exc)[:400]})}\n\n"
 
-    return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+    return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 @app.post("/api/v1/harness/runs/{run_id}/resume")
@@ -1789,7 +1798,7 @@ def council_session_stream(body: dict = Body(...), user=User):
         except Exception as exc:
             yield f"data: {json.dumps({'type': 'error', 'error': str(exc)[:400]})}\n\n"
 
-    return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+    return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 @app.post("/api/v1/council/sessions/{session_id}/execute/stream")
@@ -1811,7 +1820,7 @@ def council_session_execute_stream(session_id: str, body: dict = Body(default={}
         except Exception as exc:
             yield f"data: {json.dumps({'type': 'error', 'error': str(exc)[:400]})}\n\n"
 
-    return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+    return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")
