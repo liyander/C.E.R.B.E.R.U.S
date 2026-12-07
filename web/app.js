@@ -337,7 +337,7 @@
 
   const NAV = [
     ['', [['dashboard', 'Dashboard', 'grid'], ['overview', 'Overview', 'home']]],
-    ['Investigate', [['console', 'Enforcer console', 'chat'], ['timeline', 'Timeline', 'clock'], ['incidents', 'Incidents', 'alert'], ['queue', 'Queue', 'inbox'], ['events', 'Events', 'list'], ['ip', 'IP lookup', 'globe'], ['approvals', 'Approvals', 'check']]],
+    ['Investigate', [['console', 'Enforcer console', 'chat'], ['harness', 'AI Harness', 'cpu'], ['timeline', 'Timeline', 'clock'], ['incidents', 'Incidents', 'alert'], ['queue', 'Queue', 'inbox'], ['events', 'Events', 'list'], ['ip', 'IP lookup', 'globe'], ['approvals', 'Approvals', 'check']]],
     ['Monitor', [['watch', 'AI watch', 'eye'], ['forecast', 'Attack forecast', 'radar'], ['logs', 'Logs', 'terminal'], ['infrastructure', 'Infrastructure', 'activity'], ['assets', 'Assets', 'server'],
       ['risk', 'Asset risk', 'shield'], ['vulns', 'Vulnerability priority', 'layers'], ['patches', 'Patch plan', 'tool']]],
     ['Administer', [['users', 'Users', 'users', true], ['announcements', 'Announcements', 'megaphone', true],
@@ -2648,6 +2648,221 @@ Authorization: Bearer &lt;token&gt;
       ${p.note ? `<p class="vital-note">${esc(p.note)}</p>` : ''}
       <footer>Open ${esc(p.name.split(' ·')[0])} &rarr;</footer></a>`;
 
+  /* ── AI SOC Agent Harness View (Runs, Trace Waterfall, Skills, Agents, Evals, MCP) ── */
+  const RUN_TONE = { completed: 'ok', running: 'info', waiting_approval: 'medium', failed: 'critical', cancelled: 'low' };
+  const HARNESS_RISK_TONE = { 'read-only': 'ok', propose: 'medium', 'guarded-exec': 'high' };
+  const STEP_TONE = { skill_match: 'info', llm: '', tool: 'ok', subagent: 'info', policy: 'critical', guardrail: 'medium', final: 'ok' };
+  let harnessCache = null;
+
+  function openSkillModal(skill = null) {
+    const old = $('#harness-modal'); if (old) old.remove();
+    const s = skill || { slug: '', name: '', category: 'investigation', description: '', triggers: [], tools: [], risk_level: 'read-only', instructions: '', enabled: true };
+    const dlg = document.createElement('dialog');
+    dlg.id = 'harness-modal'; dlg.className = 'modal wide';
+    dlg.innerHTML = `<form data-form="harness-skill">
+      <h3>${skill ? `Edit skill — ${esc(s.name)}` : 'Create SOC skill'}</h3>
+      <p>Skills are reusable SOC playbooks auto-matched by trigger keywords or selected explicitly on a run.</p>
+      <div class="grid-2">
+        <div class="field"><label>Name</label><input type="text" name="name" value="${esc(s.name)}" required placeholder="e.g. Ransomware Lateral Movement"></div>
+        <div class="field"><label>Slug</label><input type="text" name="slug" value="${esc(s.slug)}" ${skill ? 'readonly' : ''} placeholder="auto-generated if blank"></div>
+        <div class="field"><label>Category</label><select name="category">${['triage', 'investigation', 'hunting', 'observability', 'exposure', 'response', 'custom'].map((c) => `<option value="${c}" ${s.category === c ? 'selected' : ''}>${c}</option>`).join('')}</select></div>
+        <div class="field"><label>Risk ceiling</label><select name="risk_level">${[['read-only', 'Read-only'], ['propose', 'Propose actions'], ['guarded-exec', 'Guarded execution']].map(([v, l]) => `<option value="${v}" ${s.risk_level === v ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
+      </div>
+      <div class="field"><label>Description</label><input type="text" name="description" value="${esc(s.description)}" placeholder="Short summary of when and why this skill applies"></div>
+      <div class="grid-2">
+        <div class="field"><label>Trigger keywords (comma-separated)</label><input type="text" name="triggers" value="${esc((s.triggers || []).join(', '))}" placeholder="ssh, brute, login, auth fail"></div>
+        <div class="field"><label>Preferred tools (comma-separated)</label><input type="text" name="tools" value="${esc((s.tools || []).join(', '))}" placeholder="get_logins, search_wazuh_alerts"></div>
+      </div>
+      <div class="field"><label>Playbook instructions (Markdown)</label><textarea name="instructions" rows="7" required placeholder="Step-by-step investigation &amp; verification procedure...">${esc(s.instructions)}</textarea></div>
+      <div class="field"><label class="check"><input type="checkbox" name="enabled" ${s.enabled !== false ? 'checked' : ''}> Enabled for auto-matching</label></div>
+      <div class="form-error"></div>
+      <div class="row end">${skill && !s.builtin ? `<button type="button" class="btn danger" data-action="harness-skill-delete" data-slug="${esc(s.slug)}">Delete</button>` : ''}
+        <span class="spacer"></span><button type="button" class="btn" data-close-modal>Cancel</button><button class="btn primary">Save skill</button></div>
+    </form>`;
+    dlg.addEventListener('click', (e) => { if (e.target === dlg || e.target.closest('[data-close-modal]')) { dlg.close(); dlg.remove(); } });
+    document.body.appendChild(dlg);
+    dlg.showModal();
+  }
+
+  function openAgentModal(agent) {
+    const old = $('#harness-modal'); if (old) old.remove();
+    const dlg = document.createElement('dialog');
+    dlg.id = 'harness-modal'; dlg.className = 'modal wide';
+    dlg.innerHTML = `<form data-form="harness-agent" data-slug="${esc(agent.slug)}">
+      <h3>Configure agent — ${esc(agent.name)}</h3>
+      <p>Control least-privilege tool allowlists, risk guardrails, step/token budgets, and model routing.</p>
+      <div class="grid-2">
+        <div class="field"><label>Display name</label><input type="text" name="name" value="${esc(agent.name)}" required></div>
+        <div class="field"><label>Risk policy</label><select name="risk_policy">${[['read-only', 'Read-only (no mutations)'], ['propose', 'Propose (approval-gated)'], ['guarded-exec', 'Guarded execution (admin SSH)']].map(([v, l]) => `<option value="${v}" ${agent.risk_policy === v ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
+        <div class="field"><label>Max tool steps</label><input type="number" name="max_steps" min="1" max="30" value="${agent.max_steps}"></div>
+        <div class="field"><label>Timeout (seconds)</label><input type="number" name="timeout_seconds" min="15" max="600" value="${agent.timeout_seconds}"></div>
+        <div class="field"><label>Max token budget</label><input type="number" name="max_tokens" min="2000" max="128000" step="1000" value="${agent.max_tokens}"></div>
+        <div class="field"><label>Model override (optional)</label><input type="text" name="model_override" value="${esc(agent.model_override || '')}" placeholder="Blank = active AI provider model"></div>
+      </div>
+      <div class="field"><label>Allowed tools (comma-separated, or <code>*</code> for all)</label><input type="text" name="allowed_tools" class="mono" value="${esc((agent.allowed_tools || []).join(', '))}"></div>
+      <div class="field"><label>Agent system prompt</label><textarea name="system_prompt" rows="5">${esc(agent.system_prompt || '')}</textarea></div>
+      <div class="form-error"></div>
+      <div class="row end"><button type="button" class="btn" data-close-modal>Cancel</button><button class="btn primary">Save policy</button></div>
+    </form>`;
+    dlg.addEventListener('click', (e) => { if (e.target === dlg || e.target.closest('[data-close-modal]')) { dlg.close(); dlg.remove(); } });
+    document.body.appendChild(dlg);
+    dlg.showModal();
+  }
+
+  views.harness = async ({ id, params }) => {
+    if (id && id.startsWith('RUN-')) {
+      const r = await api(`/harness/runs/${encodeURIComponent(id)}`);
+      const maxMs = Math.max(1, ...r.steps.map((s) => s.latency_ms || 0));
+      const gTone = r.grounding_score >= 90 ? 'ok' : r.grounding_score >= 70 ? 'medium' : 'critical';
+      const waterfall = r.steps.map((s) => {
+        const barW = s.latency_ms ? Math.max(3, Math.min(100, (s.latency_ms / maxMs) * 100)) : 0;
+        const tone = s.status === 'blocked' || s.status === 'error' ? 'critical' : (STEP_TONE[s.kind] || '');
+        return `<details class="wf-step ${s.status === 'blocked' ? 'wf-blocked' : ''}">
+          <summary>
+            <span class="wf-seq">#${s.seq}</span>
+            <span class="badge ${tone}">${esc(s.kind)}</span>
+            <b class="wf-name">${esc(s.name)}</b>
+            <span class="badge ${s.status === 'ok' ? 'ok' : s.status === 'blocked' ? 'critical' : 'high'}">${esc(s.status)}</span>
+            <span class="wf-bar">${barW ? `<i style="width:${barW.toFixed(1)}%"></i>` : ''}</span>
+            <span class="wf-ms mono">${s.latency_ms ? `${s.latency_ms} ms` : '—'}</span>
+          </summary>
+          <div class="wf-io">
+            <div><span class="muted small">Input</span><pre>${esc(JSON.stringify(s.input, null, 2))}</pre></div>
+            <div><span class="muted small">Output</span><pre>${esc(JSON.stringify(s.output, null, 2))}</pre></div>
+          </div>
+        </details>`;
+      }).join('');
+      const acts = `<button class="btn" data-action="harness-capture" data-run="${esc(r.id)}">${icon('star', 15)} Save as Eval Scenario</button>`
+        + (r.status === 'running' ? `<button class="btn danger" data-action="harness-cancel" data-run="${esc(r.id)}">Cancel run</button>` : '');
+      return page(`Run ${esc(r.id)}`, `${esc(r.agent_slug)} · ${esc(r.model || '—')} · triggered by ${esc(r.actor || r.trigger_source)}`, acts,
+        `<div class="stats app-stats" style="--n:4">
+          <div class="card stat kpi still t-${RUN_TONE[r.status] || ''}"><div class="kpi-top"><span>Status</span><div class="ico">${icon('activity', 16)}</div></div><b class="raw stat-text">${esc(r.status)}</b><small>${r.ms ? `${(r.ms / 1000).toFixed(2)} s total` : '—'}</small></div>
+          <div class="card stat kpi still t-${gTone}"><div class="kpi-top"><span>Grounding score</span><div class="ico">${icon('shield', 16)}</div></div><b>${r.grounding_score}%</b><small>Cited evidence verification</small></div>
+          <div class="card stat kpi still"><div class="kpi-top"><span>Steps &amp; tools</span><div class="ico">${icon('cpu', 16)}</div></div><b>${r.tool_calls} / ${r.total_steps}</b><small>${r.policy_blocks ? `${r.policy_blocks} policy block(s)` : 'Zero policy violations'}</small></div>
+          <div class="card stat kpi still"><div class="kpi-top"><span>Tokens used</span><div class="ico">${icon('gauge', 16)}</div></div><b>${(r.total_tokens || 0).toLocaleString()}</b><small>${r.skill_slugs.length ? `Skills: ${esc(r.skill_slugs.join(', '))}` : 'No skills triggered'}</small></div>
+        </div>
+        <div class="card card-pad" style="margin-bottom:16px"><h2>Prompt</h2><p style="margin:8px 0 0;white-space:pre-wrap">${esc(r.prompt)}</p></div>
+        ${r.reply ? `<div class="card card-pad" style="margin-bottom:16px"><h2>Agent output</h2><div style="margin-top:10px">${md(r.reply)}</div></div>` : ''}
+        ${r.error ? `<div class="callout" style="margin-bottom:16px;border-color:var(--bad-line);background:var(--bad-soft);color:var(--bad)"><b>Error:</b> ${esc(r.error)}</div>` : ''}
+        ${r.children && r.children.length ? `<div class="card card-pad" style="margin-bottom:16px"><h2>Delegated sub-agent runs</h2><div class="row" style="margin-top:10px">${r.children.map((c) => `<a class="btn sm" href="#/harness/${esc(c.id)}">${esc(c.id)} · ${esc(c.agent_slug)} (${esc(c.status)})</a>`).join('')}</div></div>` : ''}
+        <div class="card"><div class="card-pad" style="padding-bottom:12px"><h2>Execution trace waterfall (${r.steps.length} steps)</h2></div>
+          <div class="wf-list">${waterfall || '<div class="muted" style="padding:20px">No trace steps recorded.</div>'}</div></div>`,
+        `<div class="crumb"><a href="#/harness">AI Harness</a><span>/</span><span>${esc(r.id)}</span></div>`);
+    }
+
+    const d = await api('/harness');
+    harnessCache = d;
+    const tab = ['runs', 'skills', 'agents', 'evals', 'mcp'].includes(params.get('tab')) ? params.get('tab') : 'runs';
+    const st = d.stats;
+    const admin = isAdmin();
+    const tabs = `<div class="tabs" style="margin-bottom:18px">${[
+      ['runs', `Runs & Traces (${st.total_runs})`],
+      ['skills', `SOC Skills (${st.active_skills}/${st.total_skills})`],
+      ['agents', `Agents & Policies (${st.agents})`],
+      ['evals', `Replay & Evals (${d.scenarios.length})`],
+      ['mcp', `MCP Connectors (${d.mcp_servers.length})`],
+    ].map(([k, lbl]) => `<a class="${tab === k ? 'on' : ''}" href="#/harness?tab=${k}">${lbl}</a>`).join('')}</div>`;
+
+    const kpis = `<div class="stats app-stats" style="--n:4">
+      <div class="card stat kpi still"><div class="kpi-top"><span>Total harness runs</span><div class="ico">${icon('cpu', 16)}</div></div><b>${st.total_runs}</b><small>${st.active_skills} active SOC skills</small></div>
+      <div class="card stat kpi still t-${st.avg_grounding >= 90 ? 'ok' : 'medium'}"><div class="kpi-top"><span>Avg grounding score</span><div class="ico">${icon('shield', 16)}</div></div><b>${st.avg_grounding}%</b><small>Automated citation verifier</small></div>
+      <div class="card stat kpi still t-${st.policy_blocks ? 'high' : 'ok'}"><div class="kpi-top"><span>Policy blocks</span><div class="ico">${icon('alert', 16)}</div></div><b>${st.policy_blocks}</b><small>Pre-tool guardrail interceptions</small></div>
+      <div class="card stat kpi still"><div class="kpi-top"><span>Eval pass rate &amp; MCP</span><div class="ico">${icon('check', 16)}</div></div><b class="raw stat-text">${st.eval_pass_rate === null ? 'Not run' : `${st.eval_pass_rate}%`}</b><small>${st.mcp_tools} external MCP tool${st.mcp_tools === 1 ? '' : 's'}</small></div>
+    </div>`;
+
+    let body = '';
+    if (tab === 'runs') {
+      const launcher = `<div class="card card-pad" style="margin-bottom:18px">
+        <div class="section-head" style="margin-bottom:12px"><h2>Launch guarded agent run</h2><span class="muted small">Runs through skill matcher, pre-tool policy gate, untrusted-data fence, and citation verifier.</span></div>
+        <form data-form="harness-launch" class="harness-launch">
+          <div class="row" style="margin-bottom:10px">
+            <label class="fl" style="min-width:210px"><span>Agent profile</span><select name="agent_slug">${d.agents.map((a) => `<option value="${esc(a.slug)}">${esc(a.name)} (${esc(a.risk_policy)})</option>`).join('')}</select></label>
+            <label class="fl" style="min-width:220px"><span>SOC skill</span><select name="skill_slug"><option value="">Auto-match from prompt</option>${d.skills.filter((s) => s.enabled).map((s) => `<option value="${esc(s.slug)}">${esc(s.name)}</option>`).join('')}</select></label>
+          </div>
+          <div class="row"><input type="text" name="prompt" style="flex:1;min-width:260px" required placeholder="e.g. Hunt for SSH brute-force attempts and check if any attacker succeeded in the last 24 hours">
+            <button class="btn primary">${icon('play', 15)} Run agent</button></div>
+          <div class="form-error" style="margin-top:6px"></div>
+        </form></div>`;
+      const rows = d.runs.map((r) => `<tr class="clickable" data-href="#/harness/${esc(r.id)}">
+        <td class="mono"><strong>${esc(r.id)}</strong></td>
+        <td><span class="badge ${RUN_TONE[r.status] || ''}">${esc(r.status)}</span></td>
+        <td>${esc(r.agent_slug)}</td>
+        <td class="wrap">${esc(r.prompt.slice(0, 110))}${r.prompt.length > 110 ? '…' : ''}${r.skill_slugs.length ? `<div class="q-sub">${r.skill_slugs.map((sk) => `<span class="badge info">${esc(sk)}</span>`).join('')}</div>` : ''}</td>
+        <td class="num">${r.tool_calls}</td>
+        <td class="num">${r.policy_blocks ? `<span class="badge critical">${r.policy_blocks}</span>` : '0'}</td>
+        <td class="num"><span class="badge ${r.grounding_score >= 90 ? 'ok' : r.grounding_score >= 70 ? 'medium' : 'critical'}">${r.grounding_score}%</span></td>
+        <td class="num">${r.ms ? `${(r.ms / 1000).toFixed(1)}s` : '—'}</td>
+        <td class="nowrap">${agoCell(r.started_at)}</td></tr>`).join('');
+      body = launcher + (rows
+        ? `<div class="card"><div class="table-scroll"><table><tr><th>Run ID</th><th>Status</th><th>Agent</th><th>Prompt &amp; skills</th><th class="num">Tools</th><th class="num">Blocks</th><th class="num">Grounding</th><th class="num">Time</th><th>Started</th></tr>${rows}</table></div></div>`
+        : empty('No agent runs yet', 'Launch a run above or ask a question in the Enforcer console — every investigation is automatically traced here.', '', 'cpu'));
+    } else if (tab === 'skills') {
+      const cards = d.skills.map((s) => `<article class="card harness-card ${s.enabled ? '' : 'off'}">
+        <header><div><h3>${esc(s.name)}</h3><div class="row" style="gap:6px;margin-top:4px"><span class="badge info">${esc(s.category)}</span><span class="badge ${HARNESS_RISK_TONE[s.risk_level] || ''}">${esc(s.risk_level)}</span>${s.builtin ? '<span class="badge">built-in</span>' : '<span class="badge ok">custom</span>'}</div></div>
+          ${admin ? `<label class="switch" title="Enable or disable skill"><input type="checkbox" data-change="harness-skill-toggle" data-slug="${esc(s.slug)}" ${s.enabled ? 'checked' : ''}><span></span></label>` : ''}</header>
+        <p class="muted">${esc(s.description)}</p>
+        <div class="hc-meta"><div><span class="muted small">Triggers:</span> ${s.triggers.slice(0, 6).map((t) => `<span class="gf-tag">${esc(t)}</span>`).join('')}</div>
+          <div><span class="muted small">Tools:</span> ${s.tools.map((t) => `<code>${esc(t)}</code>`).join(' ')}</div></div>
+        <footer><span class="muted small mono">${esc(s.slug)}</span><span class="spacer"></span>
+          ${admin ? `<button class="btn sm" data-action="harness-skill-edit" data-slug="${esc(s.slug)}">${icon('edit', 14)} Edit playbook</button>` : ''}</footer>
+      </article>`).join('');
+      body = `<div class="section-head"><h2>SOC Skill Playbooks</h2>${admin ? `<button class="btn primary" data-action="harness-skill-new">${icon('plus', 15)} New SOC skill</button>` : ''}</div>
+        <div class="harness-grid">${cards}</div>`;
+    } else if (tab === 'agents') {
+      const cards = d.agents.map((a) => `<article class="card harness-card">
+        <header><div><h3>${esc(a.name)}</h3><div class="row" style="gap:6px;margin-top:4px"><span class="badge info">${esc(a.role)}</span><span class="badge ${HARNESS_RISK_TONE[a.risk_policy] || ''}">${esc(a.risk_policy)}</span></div></div>
+          ${admin ? `<button class="btn sm" data-action="harness-agent-edit" data-slug="${esc(a.slug)}">${icon('edit', 14)} Policy</button>` : ''}</header>
+        <p class="muted">${esc(a.description)}</p>
+        <div class="hc-budgets">
+          <div><span>Max steps</span><b>${a.max_steps}</b></div>
+          <div><span>Token cap</span><b>${(a.max_tokens / 1000).toFixed(0)}k</b></div>
+          <div><span>Timeout</span><b>${a.timeout_seconds}s</b></div>
+        </div>
+        <div class="hc-meta"><span class="muted small">Allowed tools:</span> ${(a.allowed_tools || []).slice(0, 8).map((t) => `<code>${esc(t)}</code>`).join(' ')}${a.allowed_tools.length > 8 ? ` <span class="muted small">+${a.allowed_tools.length - 8} more</span>` : ''}</div>
+      </article>`).join('');
+      body = `<div class="section-head"><h2>Scoped Multi-Agent Profiles &amp; Guardrails</h2><span class="muted small">Orchestrator can delegate sub-tasks to any specialist with strict least-privilege enforcement.</span></div>
+        <div class="harness-grid">${cards}</div>`;
+    } else if (tab === 'evals') {
+      const scRows = d.scenarios.map((s) => `<tr>
+        <td><strong>${esc(s.name)}</strong><div class="muted small">${esc(s.description)}</div></td>
+        <td><span class="badge info">${esc(s.category)}</span></td>
+        <td class="mono">${esc(s.agent_slug)}</td>
+        <td>${s.last_eval ? `<span class="badge ${s.last_eval.passed ? 'ok' : 'critical'}">${s.last_eval.passed ? 'PASS' : 'FAIL'} · ${s.last_eval.score}%</span>` : '<span class="muted small">Never run</span>'}</td>
+        <td class="nowrap"><button class="btn sm primary" data-action="harness-eval-run" data-id="${s.id}">${icon('play', 14)} Run eval</button></td></tr>`).join('');
+      const evRows = d.evals.map((e) => `<tr>
+        <td><strong>${esc(e.scenario_name)}</strong></td>
+        <td><span class="badge ${e.passed ? 'ok' : 'critical'}">${e.passed ? 'PASS' : 'FAIL'}</span></td>
+        <td class="num">${e.score}%</td>
+        <td class="mono">${esc(e.model || '—')}</td>
+        <td><a class="link mono" href="#/harness/${esc(e.run_id)}">${esc(e.run_id)}</a></td>
+        <td class="wrap">${e.checks.map((c) => `<span class="badge ${c.ok ? 'ok' : 'critical'}" style="margin:2px">${c.ok ? '✓' : '✗'} ${esc(c.check)}</span>`).join('')}</td>
+        <td class="nowrap">${agoCell(e.ts)}</td></tr>`).join('');
+      body = `<div class="card" style="margin-bottom:18px"><div class="card-pad" style="padding-bottom:10px"><h2>Offline Replay &amp; Adversarial Eval Scenarios</h2><p class="muted small" style="margin:4px 0 0">Executes against deterministic recorded fixtures — zero live telemetry mutation. Capture any production run into a scenario from its trace page.</p></div>
+        <div class="table-scroll"><table><tr><th>Scenario</th><th>Category</th><th>Agent</th><th>Last result</th><th></th></tr>${scRows}</table></div></div>
+        <div class="card"><div class="card-pad" style="padding-bottom:10px"><h2>Recent Eval Runs</h2></div>
+        ${evRows ? `<div class="table-scroll"><table><tr><th>Scenario</th><th>Result</th><th class="num">Score</th><th>Model</th><th>Trace</th><th>Assertions</th><th>When</th></tr>${evRows}</table></div>` : '<p class="muted" style="padding:18px">Run any scenario above to benchmark your active AI model and guardrails.</p>'}</div>`;
+    } else if (tab === 'mcp') {
+      const form = admin ? `<div class="card card-pad" style="margin-bottom:18px"><h2>Connect MCP Tool Server (JSON-RPC 2.0)</h2>
+        <p class="muted small" style="margin:4px 0 12px">Dynamically discover and expose external SOC tools (Slack, Jira, Velociraptor, VirusTotal, PagerDuty) through CERBERUS's policy gate.</p>
+        <form data-form="harness-mcp"><div class="grid-2">
+          <div class="field"><label>Server name</label><input type="text" name="name" required placeholder="e.g. velociraptor-mcp"></div>
+          <div class="field"><label>JSON-RPC Endpoint URL</label><input type="url" name="url" required placeholder="http://127.0.0.1:8090/mcp"></div>
+          <div class="field"><label>Authorization header (optional)</label><input type="password" name="auth_header" placeholder="Bearer sk-..."></div>
+        </div><div class="form-error"></div><button class="btn primary">${icon('plug', 15)} Connect &amp; discover tools</button></form></div>` : '';
+      const list = d.mcp_servers.length ? `<div class="harness-grid">${d.mcp_servers.map((m) => `<article class="card harness-card">
+        <header><div><h3>${esc(m.name)}</h3><small class="mono muted">${esc(m.url)}</small></div>
+          <span class="badge ${m.last_error ? 'critical' : 'ok'}">${m.last_error ? 'error' : `${m.tools.length} tools`}</span></header>
+        ${m.last_error ? `<p class="danger-text small">${esc(m.last_error)}</p>` : `<div class="hc-meta">${m.tools.map((t) => `<span class="gf-tag" title="${esc(t.description)}">${esc(t.name)}</span>`).join('') || '<span class="muted small">No tools advertised</span>'}</div>`}
+        <footer><span class="muted small">${m.last_checked ? `Checked ${ago(m.last_checked)}` : 'Never checked'}</span><span class="spacer"></span>
+          ${admin ? `<button class="btn sm" data-action="harness-mcp-probe" data-id="${m.id}">Re-probe</button><button class="btn sm ghost danger-text" data-action="harness-mcp-delete" data-id="${m.id}">Remove</button>` : ''}</footer>
+      </article>`).join('')}</div>` : empty('No MCP servers connected', 'Connect any JSON-RPC 2.0 MCP server above to dynamically extend CERBERUS with external security tools.', '', 'plug');
+      body = form + list;
+    }
+
+    return page('AI SOC Harness', 'Durable agent runtime, skill playbooks, least-privilege policies, trace waterfall, replay evals, and MCP connectors.',
+      `<a class="btn" href="#/console">${icon('chat', 15)} Enforcer console</a>`, kpis + tabs + body);
+  };
+
   views.dashboard = async () => {
     const d = await api('/dashboard');
     const t = d.threat;
@@ -3766,6 +3981,49 @@ Authorization: Bearer &lt;token&gt;
     },
     'panel-modal'(el) { openPanelModal(el.dataset.pid, el.dataset.tab || 'view'); },
     'panel-csv'(el) { exportPanelCsv(el.dataset.pid); },
+    'harness-skill-new'() { openSkillModal(null); },
+    'harness-skill-edit'(el) {
+      const s = (harnessCache && harnessCache.skills || []).find((x) => x.slug === el.dataset.slug);
+      if (s) openSkillModal(s);
+    },
+    async 'harness-skill-delete'(el) {
+      if (!await confirmDialog({ title: 'Delete this skill?', text: 'This custom SOC skill will be removed permanently.', ok: 'Delete', danger: true })) return;
+      await api(`/harness/skills/${encodeURIComponent(el.dataset.slug)}`, { method: 'DELETE' });
+      const dlg = $('#harness-modal'); if (dlg) { dlg.close(); dlg.remove(); }
+      toast('Skill deleted'); route({ soft: true });
+    },
+    'harness-agent-edit'(el) {
+      const a = (harnessCache && harnessCache.agents || []).find((x) => x.slug === el.dataset.slug);
+      if (a) openAgentModal(a);
+    },
+    async 'harness-cancel'(el) {
+      await api(`/harness/runs/${encodeURIComponent(el.dataset.run)}/cancel`, { method: 'POST' });
+      toast('Cancel requested'); route({ soft: true });
+    },
+    async 'harness-capture'(el) {
+      const a = await confirmDialog({ title: 'Save run as Replay Eval Scenario', text: 'Recorded tool outputs will be saved as offline fixtures for deterministic testing.', ok: 'Save scenario', input: `Replay ${el.dataset.run}` });
+      if (!a) return;
+      await api(`/harness/runs/${encodeURIComponent(el.dataset.run)}/capture`, { method: 'POST', body: { name: a.value } });
+      toast('Saved to Replay & Evals');
+    },
+    async 'harness-eval-run'(el) {
+      el.disabled = true; el.classList.add('loading');
+      try {
+        const r = await api(`/harness/evals/${el.dataset.id}/run`, { method: 'POST' });
+        toast(r.passed ? `Eval PASSED (${r.score}%)` : `Eval FAILED (${r.score}%)`, !r.passed);
+        route({ soft: true });
+      } finally { el.disabled = false; el.classList.remove('loading'); }
+    },
+    async 'harness-mcp-probe'(el) {
+      const r = await api(`/harness/mcp/${el.dataset.id}/probe`, { method: 'POST' });
+      toast(r.last_error ? `Probe error: ${r.last_error}` : `Discovered ${r.tools.length} tool(s)`, Boolean(r.last_error));
+      route({ soft: true });
+    },
+    async 'harness-mcp-delete'(el) {
+      if (!await confirmDialog({ title: 'Remove MCP server?', text: 'Its external tools will no longer be available to agents.', ok: 'Remove', danger: true })) return;
+      await api(`/harness/mcp/${el.dataset.id}`, { method: 'DELETE' });
+      toast('MCP server removed'); route({ soft: true });
+    },
   };
 
   const forms = {
@@ -3838,6 +4096,43 @@ Authorization: Bearer &lt;token&gt;
       await api('/reports', { method: 'PUT', body: { enabled: f.enabled.checked, frequency: f.frequency.value, weekday: Number(f.weekday.value), hour: Number(f.hour.value),
         send_to_admins: f.send_to_admins.checked, extra_recipients: f.extra_recipients.value.trim(), ai_summary: f.ai_summary.checked } });
       toast('Report schedule saved');
+      route({ soft: true });
+    },
+    async 'harness-launch'(f) {
+      const r = await api('/harness/runs', { method: 'POST', body: {
+        agent_slug: f.agent_slug.value, skill_slug: f.skill_slug.value, prompt: f.prompt.value.trim(),
+        tz_offset: -new Date().getTimezoneOffset(),
+      } });
+      toast(`Run ${r.id} completed (${r.grounding_score}% grounded)`);
+      location.hash = `#/harness/${encodeURIComponent(r.id)}`;
+    },
+    async 'harness-skill'(f) {
+      const splitCsv = (s) => String(s || '').split(',').map((x) => x.trim()).filter(Boolean);
+      await api('/harness/skills', { method: 'POST', body: {
+        slug: f.slug.value.trim(), name: f.name.value.trim(), category: f.category.value,
+        risk_level: f.risk_level.value, description: f.description.value.trim(),
+        triggers: splitCsv(f.triggers.value), tools: splitCsv(f.tools.value),
+        instructions: f.instructions.value.trim(), enabled: f.enabled.checked,
+      } });
+      const dlg = $('#harness-modal'); if (dlg) { dlg.close(); dlg.remove(); }
+      toast('SOC skill saved'); route({ soft: true });
+    },
+    async 'harness-agent'(f) {
+      const splitCsv = (s) => String(s || '').split(',').map((x) => x.trim()).filter(Boolean);
+      await api(`/harness/agents/${encodeURIComponent(f.dataset.slug)}`, { method: 'PUT', body: {
+        name: f.name.value.trim(), risk_policy: f.risk_policy.value,
+        max_steps: Number(f.max_steps.value), max_tokens: Number(f.max_tokens.value),
+        timeout_seconds: Number(f.timeout_seconds.value), model_override: f.model_override.value.trim(),
+        allowed_tools: splitCsv(f.allowed_tools.value), system_prompt: f.system_prompt.value.trim(),
+      } });
+      const dlg = $('#harness-modal'); if (dlg) { dlg.close(); dlg.remove(); }
+      toast('Agent policy updated'); route({ soft: true });
+    },
+    async 'harness-mcp'(f) {
+      const r = await api('/harness/mcp', { method: 'POST', body: {
+        name: f.name.value.trim(), url: f.url.value.trim(), auth_header: f.auth_header.value.trim(), enabled: true,
+      } });
+      toast(r.last_error ? `Saved, but probe failed: ${r.last_error}` : `Connected ${r.name} (${r.tools.length} tools)`, Boolean(r.last_error));
       route({ soft: true });
     },
     async openappsec(f) {
@@ -3950,6 +4245,13 @@ Authorization: Bearer &lt;token&gt;
   };
 
   const changes = {
+    async 'harness-skill-toggle'(el) {
+      const s = (harnessCache && harnessCache.skills || []).find((x) => x.slug === el.dataset.slug);
+      if (!s) return;
+      await api('/harness/skills', { method: 'POST', body: { ...s, enabled: el.checked } });
+      toast(el.checked ? `Skill "${s.name}" enabled` : `Skill "${s.name}" disabled`);
+      route({ soft: true });
+    },
     async 'asset-crit'(el) {
       await api(`/assets/${el.dataset.id}`, { method: 'PATCH', body: { criticality: el.value } });
       toast('Importance updated — incident priorities recalculated');

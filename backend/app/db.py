@@ -257,7 +257,10 @@ def init_db() -> None:
         conn.executescript(INTEL_SCHEMA)
         from .login_detection import SCHEMA as LOGIN_SCHEMA
         conn.executescript(LOGIN_SCHEMA)
+        from . import harness
+        conn.executescript(harness.SCHEMA)
         _migrate(conn)
+        harness.seed_defaults(conn)
         from . import secrets_store
         secrets_store.migrate(conn, DATA_DIR)
 

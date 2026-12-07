@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import accounts, ai, alerting, apps, auth, dashboard, demo, detections, grafana, insights, intel, incident_ops, openappsec, patches, predict, remote, reports, response, timeline, triage, mailer, store, tools, watch, wazuh
+from . import accounts, ai, alerting, apps, auth, dashboard, demo, detections, grafana, harness, insights, intel, incident_ops, openappsec, patches, predict, remote, reports, response, timeline, triage, mailer, store, tools, watch, wazuh
 from .db import DATA_DIR, ROOT, audit, db, get_integration, get_setting, init_db, now, set_integration, set_setting
 from .secrets_store import decrypt, encrypt
 
@@ -43,7 +43,8 @@ Admin = Depends(auth.require_admin)
 async def security_headers(request: Request, call_next):
     response = await call_next(request)
     response.headers["Content-Security-Policy"] = (
-        "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+        "default-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+        "font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; "
         "frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
@@ -1445,6 +1446,110 @@ def demo_clear(user=Admin):
         audit(conn, user["username"], "demo.cleared")
     return {"ok": True}
 
+
+
+@app.get("/api/v1/harness")
+def harness_summary(user=User):
+    with db() as conn:
+        return harness.summary(conn)
+
+
+@app.get("/api/v1/harness/runs/{run_id}")
+def harness_run_detail(run_id: str, user=User):
+    with db() as conn:
+        run = harness.get_run(conn, run_id)
+    if not run:
+        raise HTTPException(404, "Run not found")
+    return run
+
+
+@app.post("/api/v1/harness/runs")
+def harness_run_launch(body: dict = Body(...), user=User):
+    prompt = store.text(body.get("prompt"), 4000)
+    if not prompt:
+        raise HTTPException(422, "Prompt is required")
+    agent_slug = store.text(body.get("agent_slug"), 60) or "orchestrator"
+    skill_slug = store.text(body.get("skill_slug"), 60)
+    tz_offset = int(body.get("tz_offset") or 0)
+    try:
+        with db() as conn:
+            return harness.execute_run(conn, prompt=prompt, actor=user["username"], agent_slug=agent_slug,
+                                       skill_slug=skill_slug, trigger_source="harness", tz_minutes=tz_offset)
+    except ai.AIError as exc:
+        raise HTTPException(UPSTREAM_FAILED, str(exc)) from exc
+
+
+@app.post("/api/v1/harness/runs/{run_id}/cancel")
+def harness_run_cancel(run_id: str, user=User):
+    with db() as conn:
+        ok = harness.cancel_run(conn, run_id, user["username"])
+    return {"ok": ok}
+
+
+@app.post("/api/v1/harness/runs/{run_id}/capture")
+def harness_run_capture(run_id: str, body: dict = Body(default={}), user=User):
+    try:
+        with db() as conn:
+            return harness.save_scenario_from_run(conn, run_id, str(body.get("name") or ""), user["username"])
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@app.post("/api/v1/harness/skills")
+def harness_skill_save(body: dict = Body(...), user=Admin):
+    with db() as conn:
+        return harness.save_skill(conn, body, user["username"])
+
+
+@app.delete("/api/v1/harness/skills/{slug}")
+def harness_skill_delete(slug: str, user=Admin):
+    with db() as conn:
+        if not harness.delete_skill(conn, slug, user["username"]):
+            raise HTTPException(404, "Skill not found")
+    return {"ok": True}
+
+
+@app.put("/api/v1/harness/agents/{slug}")
+def harness_agent_save(slug: str, body: dict = Body(...), user=Admin):
+    with db() as conn:
+        return harness.save_agent(conn, slug, body, user["username"])
+
+
+@app.post("/api/v1/harness/evals/{scenario_id}/run")
+def harness_eval_run(scenario_id: int, user=User):
+    try:
+        with db() as conn:
+            return harness.run_eval(conn, scenario_id, user["username"])
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ai.AIError as exc:
+        raise HTTPException(UPSTREAM_FAILED, str(exc)) from exc
+
+
+@app.post("/api/v1/harness/mcp")
+def harness_mcp_save(body: dict = Body(...), user=Admin):
+    try:
+        with db() as conn:
+            return harness.save_mcp_server(conn, body, user["username"])
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.post("/api/v1/harness/mcp/{server_id}/probe")
+def harness_mcp_probe(server_id: int, user=Admin):
+    try:
+        with db() as conn:
+            return harness.probe_mcp_server(conn, server_id)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@app.delete("/api/v1/harness/mcp/{server_id}")
+def harness_mcp_delete(server_id: int, user=Admin):
+    with db() as conn:
+        if not harness.delete_mcp_server(conn, server_id, user["username"]):
+            raise HTTPException(404, "MCP server not found")
+    return {"ok": True}
 
 
 app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")

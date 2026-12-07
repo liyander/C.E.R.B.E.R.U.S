@@ -492,16 +492,22 @@ def sources(conn) -> list[dict]:
 
 
 def investigate_steps(conn, provider: dict, history: list[dict], actor: str, tz_minutes: int = 0, commands: bool = False):
-    """Run the plan -> tool call -> evidence loop within a fixed tool-call budget.
+    """Run the harness-powered plan -> policy -> tool call -> evidence loop within a fixed budget.
 
     Yields a {"type": "tool"} step before each tool runs (so a UI can show progress)
-    and finishes with one {"type": "final"} step.
+    and finishes with one {"type": "final"} step, while persisting a full harness run trace.
     """
-    tool_specs = [t for t in tools.available_tools(conn) if commands or t["function"]["name"] != "run_server_command"]
+    from . import harness
+    user_prompt = str(next((m.get("content") for m in reversed(history) if m.get("role") == "user"), "") or "")
+    agent = harness.get_agent(conn, "orchestrator")
+    matched_skills = harness.match_skills(conn, user_prompt)
+    tool_specs = [t for t in tools.available_tools(conn) + harness.mcp_tool_specs(conn) if commands or t["function"]["name"] != "run_server_command"]
     local = (datetime.now(timezone.utc) + timedelta(minutes=tz_minutes)).strftime("%a %d %b %Y, %H:%M")
     system = SYSTEM_PROMPT.format(now=now(), local=local, tz=grafana.tz_label(tz_minutes),
                                   context=_environment(conn, tool_specs))
-    asked_for = mentioned(next((m.get("content") for m in reversed(history) if m.get("role") == "user"), ""))
+    if matched_skills:
+        system += "\n\nACTIVE SOC SKILLS:\n" + "\n\n".join(s["instructions"] for s in matched_skills if s.get("instructions"))
+    asked_for = mentioned(user_prompt)
     if asked_for:
         allowed = {t for key in asked_for for t in SOURCES[key][3]} | set(ALWAYS_TOOLS)
         have = {t["function"]["name"] for t in tool_specs}
@@ -514,66 +520,116 @@ def investigate_steps(conn, provider: dict, history: list[dict], actor: str, tz_
                    "do not answer from memory or from another system."
                    + (f" Not connected to CERBERUS, so nothing can be read from: {', '.join(missing)}. Tell the user that." if missing else ""))
     messages = [{"role": "system", "content": system}, *history]
+    run_id = harness.start_run(conn, agent_slug=agent["slug"], skill_slugs=[s["slug"] for s in matched_skills],
+                               actor=actor, trigger_source="console", prompt=user_prompt, model=provider.get("model", ""))
+    started_at = time.monotonic()
+    seq = 0
+    policy_blocks = 0
+    evidence_corpus = [user_prompt]
+    max_calls = int(agent.get("max_steps") or MAX_TOOL_CALLS)
+
+    def _rec(kind, name, status="ok", inp=None, out=None, latency_ms=0):
+        nonlocal seq
+        seq += 1
+        try:
+            harness.record_step(conn, run_id, seq, kind, name, status, inp, out, latency_ms)
+        except Exception:
+            pass
+
+    if matched_skills:
+        _rec("skill_match", ", ".join(s["name"] for s in matched_skills), "ok",
+             {"prompt": user_prompt[:200]}, {"skills": [s["slug"] for s in matched_skills]})
+
     trace: list[dict] = []
     asked: set[tuple] = set()
     tools_supported = True
-
     wrap_up_sent = False
-    while True:
-        budget_left = len(trace) < MAX_TOOL_CALLS
-        if not budget_left and not wrap_up_sent:
-            messages.append({"role": "user", "content": WRAP_UP})
-            wrap_up_sent = True
-        try:
-            msg = chat_completion(provider, messages, tool_specs if tools_supported and budget_left else None)
-        except AIError as exc:
-            if tools_supported and not trace and exc.status in (400, 404, 422, 501):
-                tools_supported = False
-                messages[0]["content"] = system + NO_TOOLS_NOTE.format(snapshot=_snapshot(conn))
-                continue
-            raise
-        calls = msg.get("tool_calls") or []
-        if not calls or not tools_supported or not budget_left:
-            reply = _clean(msg.get("content"))
-            if not reply and trace and not wrap_up_sent:
+    try:
+        while True:
+            budget_left = len(trace) < max_calls
+            if not budget_left and not wrap_up_sent:
                 messages.append({"role": "user", "content": WRAP_UP})
                 wrap_up_sent = True
-                try:
-                    reply = _clean(chat_completion(provider, messages, None).get("content"))
-                except AIError:
-                    reply = ""
-            if not reply:
-                reply = _no_answer(trace) if trace else EMPTY_ANSWER
-            yield {"type": "final", "reply": reply, "trace": trace, "tools_supported": tools_supported, "model": provider["model"]}
-            return
-
-        messages.append({"role": "assistant", "content": msg.get("content") or "", "tool_calls": calls})
-        for call in calls:
-            fn = call.get("function") or {}
-            name, raw = str(fn.get("name", "")), fn.get("arguments")
+            t0 = time.monotonic()
             try:
-                args = raw if isinstance(raw, dict) else json.loads(raw or "{}")
-            except ValueError:
-                args = {}
-            if len(trace) < MAX_TOOL_CALLS:
-                yield {"type": "tool", "tool": name, "arguments": args}
-                signature = (name, json.dumps(args, sort_keys=True))
-                if signature in asked:
-                    result = json.dumps({"error": "You already ran exactly this lookup; its result is above. Use it, or try something different."})
-                elif name == "run_server_command" and commands:
-                    from . import remote
-                    result = yield from remote.chat_step(conn, args, actor)
+                msg = chat_completion(provider, messages, tool_specs if tools_supported and budget_left else None)
+            except AIError as exc:
+                if tools_supported and not trace and exc.status in (400, 404, 422, 501):
+                    tools_supported = False
+                    messages[0]["content"] = system + NO_TOOLS_NOTE.format(snapshot=_snapshot(conn))
+                    continue
+                raise
+            llm_ms = int((time.monotonic() - t0) * 1000)
+            calls = msg.get("tool_calls") or []
+            _rec("llm", provider.get("model", "model"), "ok",
+                 {"messages": len(messages)}, {"tool_calls": [c.get("function", {}).get("name") for c in calls]}, llm_ms)
+            if not calls or not tools_supported or not budget_left:
+                reply = _clean(msg.get("content"))
+                if not reply and trace and not wrap_up_sent:
+                    messages.append({"role": "user", "content": WRAP_UP})
+                    wrap_up_sent = True
+                    try:
+                        reply = _clean(chat_completion(provider, messages, None).get("content"))
+                    except AIError:
+                        reply = ""
+                if not reply:
+                    reply = _no_answer(trace) if trace else EMPTY_ANSWER
+                g_score, unverified = harness.verify_grounding(reply, "\n".join(evidence_corpus))
+                if unverified:
+                    _rec("guardrail", "citation_verifier", "ok", {"cited_missing": unverified}, {"grounding_score": g_score})
+                _rec("final", "answer", "ok", {}, {"reply_chars": len(reply), "grounding_score": g_score})
+                harness.finish_run(conn, run_id, status="completed", reply=reply, total_steps=seq, tool_calls=len(trace),
+                                   policy_blocks=policy_blocks, grounding_score=g_score, ms=int((time.monotonic() - started_at) * 1000))
+                yield {"type": "final", "reply": reply, "trace": trace, "tools_supported": tools_supported,
+                       "model": provider["model"], "run_id": run_id, "skills": [s["name"] for s in matched_skills],
+                       "grounding_score": g_score}
+                return
+
+            messages.append({"role": "assistant", "content": msg.get("content") or "", "tool_calls": calls})
+            for call in calls:
+                fn = call.get("function") or {}
+                name, raw = str(fn.get("name", "")), fn.get("arguments")
+                try:
+                    args = raw if isinstance(raw, dict) else json.loads(raw or "{}")
+                except ValueError:
+                    args = {}
+                if len(trace) < max_calls:
+                    ok, reason = harness.evaluate_policy(agent, name, args, len(trace), time.monotonic() - started_at)
+                    if not ok:
+                        policy_blocks += 1
+                        _rec("policy", name, "blocked", args, {"reason": reason})
+                        result = json.dumps({"error": f"Policy blocked: {reason}"})
+                        messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": result})
+                        continue
+                    yield {"type": "tool", "tool": name, "arguments": args}
+                    signature = (name, json.dumps(args, sort_keys=True))
+                    t1 = time.monotonic()
+                    if signature in asked:
+                        raw_res = json.dumps({"error": "You already ran exactly this lookup; its result is above. Use it, or try something different."})
+                    elif name == "run_server_command" and commands:
+                        from . import remote
+                        raw_res = yield from remote.chat_step(conn, args, actor)
+                    elif name.startswith("mcp__"):
+                        raw_res = harness.call_mcp_tool(conn, name, args)
+                    else:
+                        raw_res = tools.execute(conn, name, args, actor, tz_minutes)
+                    tool_ms = int((time.monotonic() - t1) * 1000)
+                    asked.add(signature)
+                    evidence_corpus.append(raw_res)
+                    is_err = raw_res.startswith('{"error"')
+                    _rec("tool", name, "error" if is_err else "ok", args, {"chars": len(raw_res), "preview": raw_res[:600]}, tool_ms)
+                    trace.append({"tool": name, "arguments": args, "result_chars": len(raw_res), "error": is_err})
+                    result = harness.fence_untrusted(name, raw_res)
+                    left = max_calls - len(trace)
+                    if 0 < left <= 3:
+                        result += f"\n\n[{left} lookup{'s' if left != 1 else ''} left. Start writing the answer from what you have.]"
                 else:
-                    result = tools.execute(conn, name, args, actor, tz_minutes)
-                asked.add(signature)
-                trace.append({"tool": name, "arguments": args, "result_chars": len(result),
-                              "error": result.startswith('{"error"')})
-                left = MAX_TOOL_CALLS - len(trace)
-                if 0 < left <= 3:
-                    result += f"\n\n[{left} lookup{'s' if left != 1 else ''} left. Start writing the answer from what you have.]"
-            else:
-                result = json.dumps({"error": "tool-call budget exhausted; answer with the evidence you have"})
-            messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": result})
+                    result = json.dumps({"error": "tool-call budget exhausted; answer with the evidence you have"})
+                messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": result})
+    except Exception as exc:
+        harness.finish_run(conn, run_id, status="failed", error=str(exc)[:600], total_steps=seq,
+                           tool_calls=len(trace), policy_blocks=policy_blocks, ms=int((time.monotonic() - started_at) * 1000))
+        raise
 
 
 def active_provider(conn) -> dict | None:
