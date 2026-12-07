@@ -96,7 +96,12 @@
   const icon = (name, size = 18) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.700" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${ICONS[name]}"/></svg>`;
 
   const logo = () => `<svg class="logo-mark" viewBox="0 0 143 100" role="img" aria-label="CERBERUS"><g class="logo-dash"><rect x="4.0" y="34" width="7" height="4.500"/><rect x="17.6" y="34" width="7" height="4.500"/><rect x="31.2" y="34" width="7" height="4.500"/><rect x="44.8" y="34" width="7" height="4.500"/><rect x="58.4" y="34" width="7" height="4.500"/><rect x="72.0" y="34" width="7" height="4.500"/><rect x="85.6" y="34" width="7" height="4.500"/><rect x="99.2" y="34" width="7" height="4.500"/><rect x="112.8" y="34" width="7" height="4.500"/><rect x="126.4" y="34" width="7" height="4.500"/></g><path d="M0 77H27.300L44.500 32 56.700 62 67 0H76L86.300 62 98.500 32 115.700 77H143V86H108.800L98.500 59 82.800 99.500 71.500 29 60.200 99.500 44.500 59 34.200 86H0Z" fill="currentColor"/></svg>`;
-  const ACCENTS = [['teal', 'Teal', '#0f766e'], ['indigo', 'Indigo', '#4f46e5'], ['blue', 'Blue', '#2563eb'], ['violet', 'Violet', '#7c3aed']];
+  const PALETTES = {
+    teal: { name: 'Forest', accent: '#0f766e', rail: '#19251f' },
+    indigo: { name: 'Midnight', accent: '#4f46e5', rail: '#24233e' },
+    blue: { name: 'Harbor', accent: '#2563ab', rail: '#192d3c' },
+    violet: { name: 'Plum', accent: '#845193', rail: '#35263b' },
+  };
   const pref = {
     get(key, fallback) { try { return localStorage.getItem(`cerberus-${key}`) || fallback; } catch { return fallback; } },
     set(key, value) { try { localStorage.setItem(`cerberus-${key}`, value); } catch {} },
@@ -201,27 +206,79 @@
     try { await navigator.clipboard.writeText(text); toast('Copied'); return true; } catch { toast('Copy is blocked by the browser on this address', true); return false; }
   }
 
+  const systemDark = matchMedia('(prefers-color-scheme: dark)');
+  const isColor = (value) => /^#[0-9a-f]{6}$/i.test(value);
+  function customPalette() {
+    let saved;
+    try { saved = JSON.parse(pref.get('custom-palette', 'null')); } catch {}
+    return saved && isColor(saved.accent) && isColor(saved.rail) ? saved : PALETTES.teal;
+  }
+  // Keep white button labels and light navigation text legible with any picker value.
+  function darkenTo(hex, maxLuminance) {
+    let rgb = hex.slice(1).match(/../g).map((part) => parseInt(part, 16));
+    const linear = (channel) => {
+      const n = channel / 255;
+      return n <= .04045 ? n / 12.92 : ((n + .055) / 1.055) ** 2.4;
+    };
+    while (rgb.map(linear).reduce((sum, value, i) => sum + value * [.2126, .7152, .0722][i], 0) > maxLuminance) {
+      rgb = rgb.map((channel) => Math.floor(channel * .96));
+    }
+    return '#' + rgb.map((channel) => channel.toString(16).padStart(2, '0')).join('');
+  }
+  function themePanel() {
+    const custom = customPalette();
+    return `<h2>Appearance</h2>
+      <label for="appearance-mode">Mode</label>
+      <select id="appearance-mode" data-change="appearance-mode"><option value="system">Use device setting</option><option value="light">Light</option><option value="dark">Dark</option></select>
+      <fieldset><legend>Workspace theme</legend><div class="theme-options">
+      ${Object.entries({ ...PALETTES, custom: { ...custom, name: 'Custom' } }).map(([id, item]) => `<button type="button" data-action="accent" data-value="${id}" aria-pressed="false"><i style="--sample:${item.accent};--sample-rail:${item.rail}"></i>${item.name}</button>`).join('')}
+      </div></fieldset>
+      <form data-form="custom-theme"><fieldset><legend>Custom colours</legend>
+        <label>Accent<input type="color" name="accent" value="${custom.accent}"></label>
+        <label>Navigation<input type="color" name="rail" value="${custom.rail}"></label>
+      </fieldset><button class="btn sm" type="submit">Apply custom theme</button></form>`;
+  }
   const theme = {
+    mode() {
+      const value = pref.get('theme', 'system');
+      return ['light', 'dark'].includes(value) ? value : 'system';
+    },
     current() {
-      let saved = null;
-      try { saved = localStorage.getItem('cerberus-theme'); } catch {}
-      return saved || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+      return this.mode() === 'system' ? (systemDark.matches ? 'dark' : 'light') : this.mode();
     },
     apply() {
-      const t = this.current();
-      const accent = pref.get('accent', 'teal');
-      document.documentElement.dataset.theme = t;
-      document.documentElement.dataset.accent = ACCENTS.some(([id]) => id === accent) ? accent : 'teal';
-      document.querySelectorAll('.swatch').forEach((s) => s.classList.toggle('on', s.dataset.value === document.documentElement.dataset.accent));
+      const root = document.documentElement;
+      const mode = this.current();
+      const saved = pref.get('accent', 'teal');
+      const id = saved === 'custom' || Object.hasOwn(PALETTES, saved) ? saved : 'teal';
+      const palette = id === 'custom' ? customPalette() : PALETTES[id];
+      root.dataset.theme = mode;
+      root.dataset.accent = id;
+      root.style.setProperty('--palette-ink', darkenTo(palette.accent, .175));
+      root.style.setProperty('--palette-color', palette.accent);
+      root.style.setProperty('--palette-rail', darkenTo(palette.rail, .055));
+      const panel = $('#palette-pop');
+      if (panel) {
+        $('#appearance-mode').value = this.mode();
+        panel.querySelectorAll('[data-action=accent]').forEach((button) => button.setAttribute('aria-pressed', String(button.dataset.value === id)));
+        const preview = panel.querySelector('[data-value=custom] i');
+        const custom = customPalette();
+        preview.style.setProperty('--sample', custom.accent);
+        preview.style.setProperty('--sample-rail', custom.rail);
+      }
       const btn = $('#theme-btn');
-      if (btn) { btn.innerHTML = icon(t === 'dark' ? 'sun' : 'moon'); btn.title = t === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'; }
+      if (btn) {
+        btn.innerHTML = icon(mode === 'dark' ? 'sun' : 'moon');
+        btn.title = mode === 'dark' ? 'Switch to light theme' : 'Switch to dark theme';
+        btn.setAttribute('aria-label', btn.title);
+      }
     },
     toggle() {
-      try { localStorage.setItem('cerberus-theme', this.current() === 'dark' ? 'light' : 'dark'); } catch {}
+      pref.set('theme', this.current() === 'dark' ? 'light' : 'dark');
       this.apply();
     },
   };
-
+  systemDark.addEventListener('change', () => { if (theme.mode() === 'system') theme.apply(); });
 
   function inline(text) {
     const parts = String(text).split('`');
@@ -442,9 +499,8 @@
             <a class="btn primary sm" href="#/console">${icon('spark', 15)} Ask AI</a>
             <div class="pop-wrap"><button class="btn ghost icon bell" data-action="bell" title="Notifications" aria-label="Notifications">${icon('bell')}<span class="count" data-badge="notifications" hidden></span></button>
               <div class="pop wide" id="bell-pop" hidden></div></div>
-            <div class="pop-wrap"><button class="btn ghost icon" data-action="palette" title="Colour palette" aria-label="Colour palette"><span class="swatch-dot"></span></button>
-              <div class="pop" id="palette-pop" hidden><div class="muted small">Accent colour</div>
-                <div class="swatches">${ACCENTS.map(([id, name, color]) => `<button class="swatch" data-action="accent" data-value="${id}" title="${name}" aria-label="${name}" style="background:${color}"></button>`).join('')}</div></div></div>
+            <div class="pop-wrap"><button class="btn ghost icon" data-action="palette" title="Appearance" aria-label="Appearance" aria-controls="palette-pop" aria-expanded="false"><span class="swatch-dot"></span></button>
+              <div class="pop" id="palette-pop" hidden>${themePanel()}</div></div>
             <button class="btn ghost icon" id="theme-btn" data-action="theme" aria-label="Toggle theme"></button>
           </header>
           <div class="stale" id="stale" hidden>The CERBERUS server is running an older version than this page, so some features will not work.
@@ -4252,7 +4308,12 @@ Authorization: Bearer &lt;token&gt;
       if (matchMedia('(max-width: 900px)').matches) { shell.classList.toggle('drawer'); return; }
       pref.set('sidebar', shell.classList.toggle('rail') ? 'rail' : 'open');
     },
-    palette() { const pop = $('#palette-pop'); pop.hidden = !pop.hidden; },
+    palette(button) {
+      const panel = $('#palette-pop');
+      panel.hidden = !panel.hidden;
+      button.setAttribute('aria-expanded', String(!panel.hidden));
+      if (!panel.hidden) $('#appearance-mode').focus();
+    },
     shortcuts() { shortcutsDialog(); },
     'app-pick'(el) {
       pref.set('app', el.dataset.value);
@@ -5003,6 +5064,12 @@ Authorization: Bearer &lt;token&gt;
   };
 
   const forms = {
+    'custom-theme'(form) {
+      pref.set('custom-palette', JSON.stringify({ accent: form.elements.accent.value, rail: form.elements.rail.value }));
+      pref.set('accent', 'custom');
+      theme.apply();
+      toast('Custom theme applied');
+    },
     noop() {},
     quick() { openPalette(); },
     talk(f) { const q = f.q.value; f.q.value = ''; return askTalk(q); },
@@ -5649,6 +5716,7 @@ Authorization: Bearer &lt;token&gt;
   };
 
   const changes = {
+    'appearance-mode'(select) { pref.set('theme', select.value); theme.apply(); },
     async 'studio-sched-toggle'(el) {
       await api(`/studio/council-schedules/${el.dataset.id}/toggle`, { method: 'POST', body: { enabled: el.checked } });
       toast(el.checked ? 'Council schedule enabled' : 'Council schedule paused');
@@ -5715,7 +5783,10 @@ Authorization: Bearer &lt;token&gt;
   };
 
   document.addEventListener('click', (e) => {
-    document.querySelectorAll('.pop:not([hidden])').forEach((pop) => { if (!pop.parentElement.contains(e.target)) pop.hidden = true; });
+    document.querySelectorAll('.pop:not([hidden])').forEach((pop) => { if (!pop.parentElement.contains(e.target)) {
+      pop.hidden = true;
+      if (pop.id === 'palette-pop') $('[data-action=palette]').setAttribute('aria-expanded', 'false');
+    } });
     const menuItem = e.target.closest('.menu-item');
     if (menuItem) menuItem.closest('.pop').hidden = true;
     const el = e.target.closest('[data-action]');
@@ -5790,6 +5861,12 @@ Authorization: Bearer &lt;token&gt;
     if (note) note.hidden = !e.getModifierState('CapsLock');
   });
   document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && $('#palette-pop:not([hidden])')) {
+      const button = $('[data-action=palette]');
+      actions.palette(button);
+      button.focus();
+      return;
+    }
     if (e.key === 'Escape' && $('#talk') && !$('dialog[open]')) { closeTalk(); return; }
     if (e.key === 'Escape' && $('#log-drawer') && !$('dialog[open]')) { closeDrawer(); return; }
     if (e.key === 'Enter' && e.target.matches && e.target.matches('.logrow')) { openLogDrawer(Number(e.target.dataset.i)); return; }
