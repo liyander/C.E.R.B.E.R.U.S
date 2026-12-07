@@ -37,3 +37,22 @@ All endpoints require an authenticated CERBERUS session cookie (and admin role w
 | `POST` | `/api/v1/council/sessions/{session_id}/interject` | Queue a live Human-in-the-Council analyst interjection during an active session. |
 | `POST` | `/api/v1/council/sessions/{session_id}/promote` | Promote the Council's verified synthesis & consensus verdict into a live CERBERUS incident. |
 | `GET` | `/api/v1/council/sessions/{session_id}/export` | Export a complete Markdown + JSON Council Executive Report. |
+
+---
+
+## SOC Studio Endpoints (Detection, Visual Intel, War Rooms & Ops)
+
+| Method | Path | Description |
+| :--- | :--- | :--- |
+| `GET` | `/api/v1/studio/detections` | MITRE ATT&CK 12-tactic heatmap, saved detection rules, and IOC watchlist. |
+| `POST` | `/api/v1/studio/rules/generate` | Generate a Sigma, Wazuh, Loki, or Snort rule with AI. |
+| `POST` | `/api/v1/studio/rules/test` | Dry-run test a detection rule against recent stored events. |
+| `POST` / `DELETE` | `/api/v1/studio/rules` & `/{rule_id}` | Save or remove custom detection rules. |
+| `POST` / `DELETE` | `/api/v1/studio/iocs` & `/{ioc_id}` | Add or remove IOC watchlist entries. |
+| `POST` | `/api/v1/studio/iocs/sync` | Sync live C2 IPs from abuse.ch Feodo Tracker and scan event hits. |
+| `GET` | `/api/v1/studio/threat-map` | Interactive Attack Path Graph nodes/edges, GeoIP attack markers, and open War Rooms. |
+| `GET` | `/api/v1/studio/war-room/{incident_id}` | Incident War Room payload (vitals, graph, IOCs, Council links, notes, tickets). |
+| `POST` | `/api/v1/studio/war-room/{incident_id}/ticket` | Create and link an external ticket (GitHub Issues, Jira, or Webhook). |
+| `GET` | `/api/v1/studio/ops` | Compliance scorecard (CIS/NIST/ISO), Model Leaderboard, 60s Provider Health, ChatOps & Council Schedules. |
+| `POST` / `DELETE` | `/api/v1/studio/chatops` & `/{wid}/test` | Manage and test Slack, Discord, or Microsoft Teams ChatOps webhooks *(admin)*. |
+| `POST` / `DELETE` | `/api/v1/studio/council-schedules` & `/{sid}/toggle` | Create, toggle, or delete scheduled autonomous Council briefings *(admin)*. |

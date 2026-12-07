@@ -51,6 +51,7 @@ CERBERUS is engineered as a **zero-dependency, single-process Python application
 | `db.py` | SQLite WAL connection helper, PRAGMAs, schema initialization & migrations |
 | `harness.py` | AI SOC Agent Harness: durable runs/steps, skills, guardrails, Swarm, Subagents, Agent-in-Loop, MCP, Evals, Arena, IOCs, Dry-Run |
 | `council.py` | AI SOC Council: 6-seat deliberation, Orchestrator allocation, multi-model routing & fallbacks, live interjection, weighted voting, export |
+| `soc_studio.py` | SOC Studio: MITRE heatmap, AI rule generator, IOC watchlist + Feodo sync, Attack Graph, GeoIP map, War Rooms, ChatOps, ticketing, 60s provider cooldowns, leaderboard & compliance posture |
 | `ai.py` / `tools.py` | LLM provider calls, bounded SOC data tools, usage tracking, briefings |
 | `wazuh.py` / `grafana.py` / `openappsec.py` / `snort.py` | Live telemetry clients & query builders |
 | `store.py` / `triage.py` / `incident_ops.py` / `timeline.py` | Event ingest, correlation, priority queue, AI auto-triage, notes, merge/split |

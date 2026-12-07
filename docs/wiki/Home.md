@@ -15,6 +15,7 @@
 | [**Dashboard, Monitoring & Telemetry**](Dashboard-and-Monitoring.md) | Threat Level ring, Application Vitals, native Grafana dashboards, Loki Log Explorer, AI Watch, Attack Forecast, Events & Assets. |
 | [**Investigation, Triage & Incident Workflow**](Investigation-and-Incident-Workflow.md) | Enforcer Console (`@source` mentions), Priority Queue, AI Auto-Triage, Timeline, IP Lookup (GreyNoise/AbuseIPDB), Unusual SSH Logins, and Tag & Discuss. |
 | [**Exposure, Patching & SSH Response**](Exposure-Patching-and-SSH-Response.md) | Asset Risk, CISA KEV + FIRST EPSS Vulnerability Priority, Patch Plan, Approval-Gated SSH Servers, Command Policy, Promote to Incident & Evidence Packs. |
+| [**Detection, Visual Intel & SOC Ops**](Detection-Visual-Intel-and-Ops.md) | MITRE ATT&CK Heatmap, AI Detection Rule Generator (Sigma/Wazuh/Loki/Snort), IOC Watchlist + Feodo sync, Attack Path Graph, GeoIP Threat Map, Incident War Rooms, Ticketing, ChatOps, Compliance Scorecard & Model Leaderboard. |
 
 ### AI Agentic Platform
 | Page | What You'll Learn |

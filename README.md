@@ -18,6 +18,7 @@ Complete platform documentation, how-to guides, architecture diagrams, and API r
 - [**Dashboard, Monitoring & Telemetry**](docs/wiki/Dashboard-and-Monitoring.md) — Threat Level, Grafana dashboards, Loki Log Explorer, AI Watch, Attack Forecast, Events & Assets.
 - [**Investigation, Triage & Incident Workflow**](docs/wiki/Investigation-and-Incident-Workflow.md) — Enforcer Console, Priority Queue, AI Auto-Triage, Timeline, IP Lookup, Unusual SSH Logins, and Tag & Discuss.
 - [**Exposure, Patching & SSH Response**](docs/wiki/Exposure-Patching-and-SSH-Response.md) — Asset Risk, CISA KEV + EPSS, Patch Plan, Approval-Gated SSH Servers, Command Policy, Promote to Incident & Evidence Packs.
+- [**Detection, Visual Intel & SOC Ops**](docs/wiki/Detection-Visual-Intel-and-Ops.md) — MITRE ATT&CK Heatmap, AI Detection Rule Generator (Sigma/Wazuh/Loki/Snort), IOC Watchlist + Feodo Tracker sync, Attack Path Graph, GeoIP Threat Map, Incident War Rooms, Ticketing, ChatOps, Compliance Scorecard & Model Leaderboard.
 - [**AI SOC Agent Harness**](docs/wiki/AI-Harness.md) — Durable runs, SOC Skills (`SKILL.md`), 5-layer guardrails, Dry-Run shadow mode, SOC Memory, MCP Servers, Replay Evals, and A/B Model Arena.
 - [**AI SOC Council**](docs/wiki/AI-Council.md) — 6-seat deliberation chamber (including Devil's Advocate FP Skeptic), Orchestrator allocation, multi-model routing + fallbacks, live Interjection, and Weighted Consensus Voting.
 - [**Swarm, Subagents & Agent-in-Loop**](docs/wiki/Swarm-Subagents-and-Loops.md) — Parallel Swarms, Subagent delegation trees, and iterative Actor ↔ Critic loops.
@@ -82,6 +83,14 @@ The **AI SOC Council** (`#/council`) brings multi-agent debate and consensus to 
 | Live Grafana Telemetry (`Node Exporter Full`) | Vulnerability Patch Plan & Remediation |
 | :---: | :---: |
 | ![Grafana Telemetry](docs/images/grafana-telemetry.png) | ![Patch Plan UI](docs/images/patch-plan-ui.jpg) |
+
+---
+
+## Detection Engineering, Visual Intelligence & SOC Ops
+
+- **Detection & MITRE (`#/detections`)**: 12-tactic **MITRE ATT&CK Heatmap**, **AI Detection Rule Generator** (Sigma YAML, Wazuh XML, Loki LogQL, Snort) with live historical event testing, and **IOC Watchlist** with 1-click **abuse.ch Feodo Tracker C2** feed sync.
+- **Attack Graph, GeoIP Map & War Rooms (`#/threat-map`, `#/war-room/{id}`)**: Clickable SVG **Attack Path Graph**, geolocated **Live GeoIP Threat Map**, and dedicated **Incident War Rooms** with **GitHub Issues / Jira / Webhook** ticket sync.
+- **Compliance, ChatOps & LLM Ops (`#/compliance`)**: Live **CIS / NIST CSF / ISO 27001 Compliance Scorecard** (+ Auditor `.md` export), **60s Provider Rate-Limit Cooldowns**, **Model Accuracy, Latency & Cost Leaderboard**, **Slack / Discord / Teams ChatOps**, and **Scheduled Autonomous Council Briefings**.
 
 ---
 
@@ -241,6 +250,7 @@ The **AI SOC Council** (`#/council`) brings multi-agent debate and consensus to 
 | `ai.py` | AI provider calls, tool loop, briefings, triage & closure prompts, usage accounting |
 | `harness.py` | AI SOC Agent Harness: durable runs/steps, skills, guardrails, Swarm, Subagents, Agent-in-Loop, MCP, evals, Arena, IOCs |
 | `council.py` | AI SOC Council: 6-seat deliberation, Orchestrator allocation, multi-model routing & fallbacks, interjections, consensus voting |
+| `soc_studio.py` | SOC Studio: MITRE heatmap, AI rule generator, IOC watchlist + Feodo sync, Attack Graph, GeoIP map, War Rooms, ChatOps, ticketing, 60s cooldowns, leaderboard & compliance |
 | `tools.py` | The read-only tools the AI analyst may call |
 | `wazuh.py` | Wazuh dashboard/indexer client, alert pull, SCA, agents, vulnerabilities |
 | `grafana.py` | Prometheus + Loki via the Grafana datasource proxy, server health, SSH-login parsing |
