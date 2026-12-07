@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import accounts, ai, alerting, apps, auth, dashboard, demo, detections, grafana, harness, insights, intel, incident_ops, openappsec, patches, predict, remote, reports, response, timeline, triage, mailer, store, tools, watch, wazuh
+from . import accounts, ai, alerting, apps, auth, council, dashboard, demo, detections, grafana, harness, insights, intel, incident_ops, openappsec, patches, predict, remote, reports, response, timeline, triage, mailer, store, tools, watch, wazuh
 from .db import DATA_DIR, ROOT, audit, db, get_integration, get_setting, init_db, now, set_integration, set_setting
 from .secrets_store import decrypt, encrypt
 
@@ -1671,6 +1671,83 @@ def harness_pipeline_run(slug: str, body: dict = Body(...), user=User):
         raise HTTPException(404, str(exc)) from exc
     except ai.AIError as exc:
         raise HTTPException(UPSTREAM_FAILED, str(exc)) from exc
+
+
+# ── AI SOC Council ──
+
+@app.get("/api/v1/council")
+def council_index(user=User):
+    with db() as conn:
+        return council.summary(conn)
+
+
+@app.get("/api/v1/council/sessions/{session_id}")
+def council_session_detail(session_id: str, user=User):
+    with db() as conn:
+        s = council.get_session(conn, session_id)
+    if not s:
+        raise HTTPException(404, "Council session not found")
+    return s
+
+
+@app.put("/api/v1/council/members/{slug}")
+def council_member_update(slug: str, body: dict = Body(...), user=User):
+    try:
+        with db() as conn:
+            return council.save_member(conn, slug, body)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.post("/api/v1/council/sessions/stream")
+def council_session_stream(body: dict = Body(...), user=User):
+    task = store.text(body.get("task"), 3000)
+    if not task:
+        raise HTTPException(422, "Task is required")
+    mode = str(body.get("mode") or "auto")
+    routing_mode = str(body.get("routing_mode") or "council_decides")
+    member_slugs = body.get("member_slugs") if isinstance(body.get("member_slugs"), list) else None
+    tz_offset = int(body.get("tz_offset") or 0)
+
+    def gen():
+        try:
+            with db() as conn:
+                for ev in council.run_council_stream(
+                    conn,
+                    task=task,
+                    actor=user["username"],
+                    mode=mode,
+                    routing_mode=routing_mode,
+                    member_slugs=member_slugs,
+                    tz_minutes=tz_offset,
+                ):
+                    yield f"data: {json.dumps(ev, default=str)}\n\n"
+        except Exception as exc:
+            yield f"data: {json.dumps({'type': 'error', 'error': str(exc)[:400]})}\n\n"
+
+    return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+
+
+@app.post("/api/v1/council/sessions/{session_id}/execute/stream")
+def council_session_execute_stream(session_id: str, body: dict = Body(default={}), user=User):
+    plan_override = body.get("plan") if isinstance(body.get("plan"), dict) else None
+    tz_offset = int(body.get("tz_offset") or 0)
+
+    def gen():
+        try:
+            with db() as conn:
+                for ev in council.execute_saved_plan_stream(
+                    conn,
+                    session_id,
+                    actor=user["username"],
+                    plan_override=plan_override,
+                    tz_minutes=tz_offset,
+                ):
+                    yield f"data: {json.dumps(ev, default=str)}\n\n"
+        except Exception as exc:
+            yield f"data: {json.dumps({'type': 'error', 'error': str(exc)[:400]})}\n\n"
+
+    return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
 
 
 app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")

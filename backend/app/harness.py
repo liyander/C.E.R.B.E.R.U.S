@@ -1193,10 +1193,11 @@ def import_skill_md(conn, raw_md: str, actor: str) -> dict:
 def execute_run_stream(conn, *, prompt: str, actor: str, agent_slug: str = "orchestrator", skill_slug: str = "",
                        trigger_source: str = "harness", tz_minutes: int = 0, parent_run_id: str = "",
                        fixtures: dict | None = None, depth: int = 0, resume_from: dict | None = None,
-                       guidance: str = "", pause_on_proposal: bool = False):
+                       guidance: str = "", pause_on_proposal: bool = False,
+                       providers_override: list[dict] | None = None):
     """Generator yielding live SSE-ready trace events while executing a durable, guarded agent run."""
     agent = get_agent(conn, agent_slug if not resume_from else resume_from["agent_slug"])
-    providers = resolve_providers(conn, agent)
+    providers = list(providers_override) if providers_override else resolve_providers(conn, agent)
     if not providers:
         raise ai.AIError("No AI provider is active. Configure one under AI Providers first.")
     active_model = providers[0].get("model", "")

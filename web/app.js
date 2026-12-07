@@ -337,7 +337,7 @@
 
   const NAV = [
     ['', [['dashboard', 'Dashboard', 'grid'], ['overview', 'Overview', 'home']]],
-    ['Investigate', [['console', 'Enforcer console', 'chat'], ['harness', 'AI Harness', 'cpu'], ['timeline', 'Timeline', 'clock'], ['incidents', 'Incidents', 'alert'], ['queue', 'Queue', 'inbox'], ['events', 'Events', 'list'], ['ip', 'IP lookup', 'globe'], ['approvals', 'Approvals', 'check']]],
+    ['Investigate', [['console', 'Enforcer console', 'chat'], ['harness', 'AI Harness', 'cpu'], ['council', 'AI Council', 'users'], ['timeline', 'Timeline', 'clock'], ['incidents', 'Incidents', 'alert'], ['queue', 'Queue', 'inbox'], ['events', 'Events', 'list'], ['ip', 'IP lookup', 'globe'], ['approvals', 'Approvals', 'check']]],
     ['Monitor', [['watch', 'AI watch', 'eye'], ['forecast', 'Attack forecast', 'radar'], ['logs', 'Logs', 'terminal'], ['infrastructure', 'Infrastructure', 'activity'], ['assets', 'Assets', 'server'],
       ['risk', 'Asset risk', 'shield'], ['vulns', 'Vulnerability priority', 'layers'], ['patches', 'Patch plan', 'tool']]],
     ['Administer', [['users', 'Users', 'users', true], ['announcements', 'Announcements', 'megaphone', true],
@@ -3013,6 +3013,276 @@ Authorization: Bearer &lt;token&gt;
     return mount ? { html, mount } : html;
   };
 
+  let councilCache = null;
+  const COUNCIL_STATUS_TONE = {
+    completed: 'ok', deliberating: 'info', deciding: 'info', executing: 'info', synthesizing: 'info',
+    awaiting_approval: 'high', failed: 'critical', cancelled: 'medium',
+  };
+  const COUNCIL_PHASE_LABEL = {
+    discussion: 'Deliberation', decision: 'Orchestrator Decision', execution: 'Harness Execution', synthesis: 'Final Synthesis',
+  };
+
+  function councilMsgCard(m) {
+    const isOrch = m.speaker_role === 'orchestrator';
+    const meta = m.metadata || {};
+    const phaseCls = `cm-phase-${String(m.phase || 'discussion').replace(/[^a-z]/g, '')}`;
+    return `<article class="cm-card ${isOrch ? 'cm-orch' : ''} ${phaseCls}">
+      <header class="cm-head">
+        <div class="cm-who">
+          <span class="cm-av ${isOrch ? 'orch' : ''}">${icon(isOrch ? 'cpu' : 'shield', 14)}</span>
+          <div>
+            <b>${esc(m.speaker_name)}</b>
+            <div class="cm-badges">
+              <span class="badge ${m.phase === 'decision' || m.phase === 'synthesis' ? 'ok' : m.phase === 'execution' ? 'info' : ''}">${esc(COUNCIL_PHASE_LABEL[m.phase] || m.phase)}</span>
+              ${m.model_used ? `<span class="badge mono">${esc(m.provider_name ? `${m.provider_name} / ${m.model_used}` : m.model_used)}</span>` : ''}
+              ${m.fallback_used ? `<span class="badge high" title="${esc(m.fallback_note || 'Fallback model used')}">Fallback</span>` : ''}
+              ${meta.subtask_id ? `<span class="badge">${esc(meta.subtask_id)}: ${esc(meta.title || '')}</span>` : ''}
+              ${meta.grounding_score !== undefined ? `<span class="badge ${meta.grounding_score >= 90 ? 'ok' : 'medium'}">${meta.grounding_score}% grounded</span>` : ''}
+            </div>
+          </div>
+        </div>
+        <div class="cm-right">
+          ${m.run_id ? `<a class="btn sm ghost mono" href="#/harness/${esc(m.run_id)}">${icon('activity', 13)} ${esc(m.run_id)}</a>` : ''}
+          ${m.latency_ms ? `<span class="muted small mono">${(m.latency_ms / 1000).toFixed(1)}s</span>` : ''}
+        </div>
+      </header>
+      <div class="cm-body">${md(m.content || '')}</div>
+      ${m.fallback_note ? `<div class="cm-fb-note">${icon('alert', 13)} ${esc(m.fallback_note)}</div>` : ''}
+    </article>`;
+  }
+
+  function renderPlanEditor(sess, d) {
+    const plan = sess.final_plan || {};
+    const assigns = plan.assignments || [];
+    const editable = sess.status === 'awaiting_approval';
+    const members = d ? d.members : [];
+    const providers = d ? d.providers : [];
+    const skills = d ? d.skills : [];
+    const provName = (pid) => {
+      const p = providers.find((x) => Number(x.id) === Number(pid));
+      return p ? p.name : 'Auto / Default';
+    };
+    if (!assigns.length) return '';
+    return `<section class="card card-pad" style="margin-bottom:18px" id="council-plan-box">
+      <div class="section-head" style="margin-bottom:10px">
+        <div>
+          <h2>Orchestrator Final Assignment Plan (${assigns.length} subtask${assigns.length === 1 ? '' : 's'})</h2>
+          <p class="muted small" style="margin:3px 0 0">${esc(plan.decision_summary || '')}</p>
+        </div>
+        ${editable ? `<span class="badge high">Awaiting approval — edit assignments or models below, then execute</span>` : ''}
+      </div>
+      <form data-form="council-execute" data-session="${esc(sess.id)}">
+        <div class="table-scroll"><table>
+          <tr><th>ID</th><th>Subtask &amp; Rationale</th><th>Assigned Member</th><th>Harness Skill</th><th>Provider</th><th>Model</th><th>Wave</th></tr>
+          ${assigns.map((a, idx) => `<tr>
+            <td class="mono"><b>${esc(a.subtask_id || `T${idx + 1}`)}</b></td>
+            <td class="wrap"><strong>${esc(a.title)}</strong><div class="muted small">${esc(a.rationale || a.prompt.slice(0, 110))}</div></td>
+            <td>${editable
+              ? `<select name="member_${idx}">${members.map((m) => `<option value="${esc(m.slug)}" ${m.slug === a.assigned_member ? 'selected' : ''}>${esc(m.name)}</option>`).join('')}</select>`
+              : `<span class="badge info">${esc(a.assigned_name || a.assigned_member)}</span>`}</td>
+            <td>${editable
+              ? `<select name="skill_${idx}"><option value="">Auto-match</option>${skills.map((s) => `<option value="${esc(s.slug)}" ${s.slug === a.skill_slug ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select>`
+              : (a.skill_slug ? `<span class="badge">${esc(a.skill_slug)}</span>` : '<span class="muted small">auto</span>')}</td>
+            <td>${editable
+              ? `<select name="prov_${idx}"><option value="">Seat default</option>${providers.map((p) => `<option value="${p.id}" ${Number(p.id) === Number(a.recommended_provider_id) ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select>`
+              : `<span class="muted small">${esc(provName(a.recommended_provider_id))}</span>`}</td>
+            <td>${editable
+              ? `<input type="text" name="model_${idx}" value="${esc(a.recommended_model || '')}" placeholder="auto / custom model" list="council-models-dl" style="min-width:150px">`
+              : `<code class="small">${esc(a.recommended_model || 'seat default')}</code>`}</td>
+            <td class="mono small">${esc(a.parallel_group || 'wave-1')}</td>
+          </tr>`).join('')}
+        </table></div>
+        ${editable ? `<div class="row" style="margin-top:14px;justify-content:flex-end">
+          <button class="btn primary">${icon('play', 15)} Approve &amp; Execute via AI Harness</button>
+        </div>` : ''}
+        <div class="form-error" style="margin-top:8px"></div>
+      </form>
+      <div id="council-exec-live" hidden style="margin-top:14px"></div>
+    </section>`;
+  }
+
+  function openCouncilMemberModal(slug) {
+    const d = councilCache;
+    if (!d) return;
+    const m = d.members.find((x) => x.slug === slug);
+    if (!m) return;
+    const allModels = [...new Set(d.providers.flatMap((p) => p.suggested_models || []))];
+    const fbLines = (m.fallback_chain || []).map((f) => `${f.provider_id || ''}:${f.model || ''}`).join('\n');
+    const provLegend = d.providers.map((p) => `<code>${p.id}</code> = ${esc(p.name)} (${esc(p.model)})`).join(' · ');
+    openModal(`Configure ${m.name}`, `<form data-form="council-member" data-slug="${esc(m.slug)}">
+      <div class="grid-2">
+        <div class="field"><label>Display name</label><input type="text" name="name" required value="${esc(m.name)}"></div>
+        <div class="field"><label>Linked Harness Agent Profile</label><select name="agent_slug">${d.agents.map((a) => `<option value="${esc(a.slug)}" ${a.slug === m.agent_slug ? 'selected' : ''}>${esc(a.name)} (${esc(a.risk_policy)})</option>`).join('')}</select></div>
+      </div>
+      <div class="field"><label>Council Specialty &amp; Responsibilities</label><textarea name="specialty" rows="2">${esc(m.specialty)}</textarea></div>
+      <div class="grid-2">
+        <div class="field"><label>Primary Provider</label><select name="provider_id"><option value="">Default active provider</option>${d.providers.map((p) => `<option value="${p.id}" ${Number(p.id) === Number(m.provider_id) ? 'selected' : ''}>#${p.id} ${esc(p.name)} (${esc(p.kind)})</option>`).join('')}</select></div>
+        <div class="field"><label>Primary Model (same or different provider)</label><input type="text" name="model_name" list="cm-modal-models" value="${esc(m.model_name || '')}" placeholder="Leave blank for provider default">
+          <datalist id="cm-modal-models">${allModels.map((x) => `<option value="${esc(x)}"></option>`).join('')}</datalist></div>
+      </div>
+      <div class="field"><label>Fallback Chain (one per line: <code>provider_id:model_name</code> or <code>:model_name</code>)</label>
+        <textarea name="fallback_text" rows="3" placeholder="1:gpt-4o-mini&#10;2:gemini-2.5-flash">${esc(fbLines)}</textarea>
+        <div class="hint">Configured providers: ${provLegend || 'none'}. Supports different models on the same provider AND different providers.</div>
+      </div>
+      <div class="form-error"></div>
+      <div class="row" style="justify-content:flex-end;margin-top:12px"><button type="button" class="btn ghost" data-action="modal-close">Cancel</button><button class="btn primary">${icon('check', 15)} Save seat</button></div>
+    </form>`);
+  }
+
+  views.council = async ({ id, params }) => {
+    const d = await api('/council');
+    councilCache = d;
+    const allModels = [...new Set(d.providers.flatMap((p) => p.suggested_models || []))];
+    const modelDatalist = `<datalist id="council-models-dl">${allModels.map((x) => `<option value="${esc(x)}"></option>`).join('')}</datalist>`;
+
+    if (id && id.startsWith('CNC-')) {
+      const s = await api(`/council/sessions/${encodeURIComponent(id)}`);
+      const gTone = s.grounding_score >= 90 ? 'ok' : s.grounding_score >= 70 ? 'medium' : 'critical';
+      const discMsgs = (s.messages || []).filter((m) => m.phase === 'discussion' || m.phase === 'decision');
+      const execMsgs = (s.messages || []).filter((m) => m.phase === 'execution');
+      return page(`Council ${esc(s.id)}`, `${esc(s.routing_mode === 'council_decides' ? 'Council-routed models' : 'User-pinned models')} · ${esc(s.actor || 'analyst')} · ${ago(s.created_at)}`,
+        `<a class="btn" href="#/council">${icon('users', 15)} All sessions</a>`,
+        `${modelDatalist}
+        <div class="stats app-stats" style="--n:4">
+          <div class="card stat kpi still t-${COUNCIL_STATUS_TONE[s.status] || ''}"><div class="kpi-top"><span>Status</span><div class="ico">${icon('activity', 16)}</div></div><b class="raw stat-text">${esc(s.status.replace('_', ' '))}</b><small>${s.ms ? `${(s.ms / 1000).toFixed(1)}s total` : 'In progress'}</small></div>
+          <div class="card stat kpi still t-${gTone}"><div class="kpi-top"><span>Avg grounding</span><div class="ico">${icon('shield', 16)}</div></div><b>${s.grounding_score}%</b><small>Verified via AI Harness</small></div>
+          <div class="card stat kpi still"><div class="kpi-top"><span>Subtasks executed</span><div class="ico">${icon('cpu', 16)}</div></div><b>${execMsgs.length} / ${(s.final_plan?.assignments || []).length}</b><small>Full Harness guardrails active</small></div>
+          <div class="card stat kpi still"><div class="kpi-top"><span>Tokens used</span><div class="ico">${icon('gauge', 16)}</div></div><b>${(s.total_tokens || 0).toLocaleString()}</b><small>${discMsgs.length} deliberation turns</small></div>
+        </div>
+        <div class="card card-pad" style="margin-bottom:16px"><h2>Council Mission</h2><p style="margin:6px 0 0;font-size:14.5px;white-space:pre-wrap">${esc(s.task)}</p></div>
+        ${s.error ? `<div class="callout" style="margin-bottom:16px;border-color:var(--bad-line);background:var(--bad-soft);color:var(--bad)"><b>Error:</b> ${esc(s.error)}</div>` : ''}
+        ${s.final_synthesis ? `<section class="card card-pad council-verdict" style="margin-bottom:18px">
+          <div class="section-head" style="margin-bottom:10px"><h2>${icon('spark', 18)} Orchestrator Final Synthesis</h2>
+            <button type="button" class="btn sm ghost" data-action="copy-text" data-text="${esc(s.final_synthesis)}">${icon('copy', 14)} Copy verdict</button></div>
+          <div>${md(s.final_synthesis)}</div></section>` : ''}
+        ${renderPlanEditor(s, d)}
+        ${execMsgs.length ? `<div class="section-head" style="margin-top:18px"><h2>Phase 3 — Harness Execution Reports (${execMsgs.length})</h2><span class="muted small">Every agent ran with full Harness skills, policy gates, memory &amp; trace waterfall.</span></div>
+          <div class="cm-feed" style="margin-bottom:18px">${execMsgs.map(councilMsgCard).join('')}</div>` : ''}
+        <div class="section-head"><h2>Phase 1 &amp; 2 — Council Deliberation &amp; Orchestrator Decision (${discMsgs.length})</h2></div>
+        <div class="cm-feed">${discMsgs.map(councilMsgCard).join('') || '<p class="muted">No deliberation messages recorded.</p>'}</div>`,
+        `<div class="crumb"><a href="#/council">AI Council</a><span>/</span><span>${esc(s.id)}</span></div>`);
+    }
+
+    const tab = ['chamber', 'seats'].includes(params.get('tab')) ? params.get('tab') : 'chamber';
+    const st = d.stats;
+    const kpis = `<div class="stats app-stats" style="--n:4">
+      <div class="card stat kpi still"><div class="kpi-top"><span>Council sessions</span><div class="ico">${icon('users', 16)}</div></div><b>${st.total_sessions}</b><small>Deliberation + Harness execution</small></div>
+      <div class="card stat kpi still"><div class="kpi-top"><span>Active seats</span><div class="ico">${icon('shield', 16)}</div></div><b>${st.active_members} / ${st.total_members}</b><small>Orchestrator + SOC specialists</small></div>
+      <div class="card stat kpi still"><div class="kpi-top"><span>Providers &amp; models</span><div class="ico">${icon('spark', 16)}</div></div><b>${st.providers_available}</b><small>${allModels.length} selectable models + fallback</small></div>
+      <div class="card stat kpi still t-${st.avg_grounding >= 90 ? 'ok' : 'medium'}"><div class="kpi-top"><span>Avg grounding</span><div class="ico">${icon('check', 16)}</div></div><b>${st.avg_grounding}%</b><small>Harness citation verified</small></div>
+    </div>`;
+
+    const tabs = `<nav class="harness-tabs" aria-label="Council sections">
+      <a class="${tab === 'chamber' ? 'on' : ''}" href="#/council?tab=chamber">${icon('users', 15)}<span>Council Chamber</span><span class="ht-cnt">${st.total_sessions}</span></a>
+      <a class="${tab === 'seats' ? 'on' : ''}" href="#/council?tab=seats">${icon('cpu', 15)}<span>Seats, Models &amp; Fallbacks</span><span class="ht-cnt">${st.active_members}</span></a>
+    </nav>`;
+
+    const COUNCIL_MISSIONS = [
+      ['Full Intrusion Hunt & Containment', 'Investigate potential SSH, WAF, and Wazuh intrusions over the last 24 hours, correlate IOCs, and prepare a prioritized containment plan'],
+      ['Multi-Layer Alert Triage', 'Triage our highest-severity open incidents, cross-check endpoint & network telemetry, and separate true positives from scanning noise'],
+      ['KEV Exposure & Patch Battle Plan', 'Identify our highest-risk internet-facing assets, correlate CISA KEV/EPSS vulnerabilities with recent attacks, and draft an emergency patch order'],
+    ];
+
+    let body = '';
+    if (tab === 'chamber') {
+      const specialists = d.members.filter((m) => m.role !== 'orchestrator' && m.enabled);
+      const launcher = `<section class="card harness-hero">
+        <div class="hh-head">
+          <div class="hh-title">
+            <div class="hh-ico">${icon('users', 20)}</div>
+            <div><h2>Convene the AI SOC Council</h2><p>Agents discuss the task, propose ownership &amp; model tiers, the Orchestrator decides who does what, and every subtask runs through the full AI Harness.</p></div>
+          </div>
+          <div class="hh-shields">
+            <span class="hh-shield"><i></i>Multi-Agent Debate</span>
+            <span class="hh-shield"><i></i>Orchestrator Decision</span>
+            <span class="hh-shield"><i></i>Multi-Model + Fallback</span>
+            <span class="hh-shield"><i></i>Full Harness Tools</span>
+          </div>
+        </div>
+        <form data-form="council-launch">
+          <div class="hh-controls">
+            <label class="fl" style="min-width:210px"><span>Execution flow</span><select name="mode">
+              <option value="auto">Auto: Discuss → Decide → Execute</option>
+              <option value="plan_only">Review plan before execution (editable)</option>
+            </select></label>
+            <label class="fl" style="min-width:230px"><span>Model &amp; provider routing</span><select name="routing_mode">
+              <option value="council_decides">Council decides best model/provider</option>
+              <option value="user_pinned">User-pinned seat models only</option>
+            </select></label>
+            <div class="fl" style="flex:1;min-width:240px"><span>Participating specialists</span>
+              <div class="row" style="gap:8px;padding-top:4px">${specialists.map((m) => `<label class="check"><input type="checkbox" name="members" value="${esc(m.slug)}" checked> ${esc(m.name)}</label>`).join('')}</div>
+            </div>
+          </div>
+          <div class="hh-prompt-bar">
+            ${icon('spark', 18)}
+            <input type="text" name="task" required placeholder="Give the Council a complex SOC mission to debate, allocate, and execute…">
+            <button class="btn primary">${icon('play', 15)} Convene council</button>
+          </div>
+          <div class="hh-presets">
+            <span class="hh-presets-lbl">Council missions:</span>
+            ${COUNCIL_MISSIONS.map(([lbl, task]) => `<button type="button" class="hh-chip" data-action="council-preset" data-task="${esc(task)}">${icon('radar', 13)} ${esc(lbl)}</button>`).join('')}
+          </div>
+          <div class="form-error" style="margin-top:8px"></div>
+        </form>
+        <div id="council-live" hidden style="margin-top:16px"></div>
+      </section>`;
+
+      const rows = d.sessions.map((s) => `<tr class="clickable" data-href="#/council/${esc(s.id)}">
+        <td class="mono"><strong>${esc(s.id)}</strong></td>
+        <td><span class="badge ${COUNCIL_STATUS_TONE[s.status] || ''}">${esc(s.status.replace('_', ' '))}</span></td>
+        <td class="wrap">${esc(s.task.slice(0, 120))}${s.task.length > 120 ? '…' : ''}</td>
+        <td class="num">${(s.final_plan?.assignments || []).length}</td>
+        <td><span class="badge">${esc(s.routing_mode === 'council_decides' ? 'Council routed' : 'User pinned')}</span></td>
+        <td class="num"><span class="badge ${s.grounding_score >= 90 ? 'ok' : 'medium'}">${s.grounding_score}%</span></td>
+        <td class="num">${s.ms ? `${(s.ms / 1000).toFixed(1)}s` : '—'}</td>
+        <td class="nowrap">${agoCell(s.created_at)}</td></tr>`).join('');
+
+      body = launcher + (rows
+        ? `<div class="card"><div class="table-scroll"><table><tr><th>Session</th><th>Status</th><th>Mission</th><th class="num">Subtasks</th><th>Routing</th><th class="num">Grounding</th><th class="num">Time</th><th>Started</th></tr>${rows}</table></div></div>`
+        : empty('No council sessions yet', 'Convene the Council above to watch the Orchestrator and specialist agents deliberate, assign work, and execute via the AI Harness.', '', 'users'));
+    } else {
+      const provById = Object.fromEntries(d.providers.map((p) => [p.id, p]));
+      const cards = d.members.map((m) => {
+        const prov = provById[m.provider_id];
+        const fbTags = (m.fallback_chain || []).map((f) => {
+          const fp = provById[f.provider_id];
+          return `<span class="gf-tag">${esc(fp ? fp.name : 'Default')}:${esc(f.model || (fp ? fp.model : 'default'))}</span>`;
+        }).join('');
+        return `<article class="card harness-card ${m.enabled ? '' : 'off'}">
+          <header>
+            <div class="hc-head-main">
+              <div class="hc-ico">${icon(m.role === 'orchestrator' ? 'cpu' : 'shield', 16)}</div>
+              <div>
+                <h3>${esc(m.name)}</h3>
+                <div class="row" style="gap:6px;margin-top:4px">
+                  <span class="badge ${m.role === 'orchestrator' ? 'ok' : 'info'}">${esc(m.role)}</span>
+                  <span class="badge mono">harness:${esc(m.agent_slug)}</span>
+                </div>
+              </div>
+            </div>
+            <label class="switch" title="Enable or disable seat"><input type="checkbox" data-change="council-member-toggle" data-slug="${esc(m.slug)}" ${m.enabled ? 'checked' : ''}><span></span></label>
+          </header>
+          <p class="muted">${esc(m.specialty)}</p>
+          <div class="hc-meta">
+            <div><span class="muted small">Primary model:</span> <code>${esc(prov ? prov.name : 'Active default')}</code> / <code>${esc(m.model_name || (prov ? prov.model : 'provider default'))}</code></div>
+            <div><span class="muted small">Fallback chain:</span> ${fbTags || '<span class="muted small">Automatic failover across configured providers</span>'}</div>
+          </div>
+          <footer>
+            <span class="muted small mono">${esc(m.slug)}</span><span class="spacer"></span>
+            <button class="btn sm" data-action="council-member-edit" data-slug="${esc(m.slug)}">${icon('edit', 14)} Models &amp; Fallback</button>
+          </footer>
+        </article>`;
+      }).join('');
+      body = `<div class="section-head"><h2>Council Seats, Multi-Model Routing &amp; Fallback Chains</h2>
+        <span class="muted small">Assign different models from the same provider OR different providers to each seat, with ordered fallbacks.</span></div>
+        <div class="harness-grid">${cards}</div>`;
+    }
+
+    return page('AI Council', 'Multi-agent deliberation chamber where the Orchestrator and specialist agents debate, assign tasks, pick models with fallback, and execute via the AI Harness.',
+      `<a class="btn" href="#/harness">${icon('cpu', 15)} AI Harness</a><a class="btn" href="#/providers">${icon('spark', 15)} Providers</a>`,
+      modelDatalist + kpis + tabs + body);
+  };
+
   views.dashboard = async () => {
     const d = await api('/dashboard');
     const t = d.threat;
@@ -4131,6 +4401,13 @@ Authorization: Bearer &lt;token&gt;
     },
     'panel-modal'(el) { openPanelModal(el.dataset.pid, el.dataset.tab || 'view'); },
     'panel-csv'(el) { exportPanelCsv(el.dataset.pid); },
+    'council-preset'(el) {
+      const f = $('form[data-form="council-launch"]');
+      if (!f) return;
+      if (f.task) f.task.value = el.dataset.task || '';
+      f.task && f.task.focus();
+    },
+    'council-member-edit'(el) { openCouncilMemberModal(el.dataset.slug); },
     'harness-preset'(el) {
       const f = $('form[data-form="harness-launch"]');
       if (!f) return;
@@ -4273,6 +4550,125 @@ Authorization: Bearer &lt;token&gt;
       await api('/reports', { method: 'PUT', body: { enabled: f.enabled.checked, frequency: f.frequency.value, weekday: Number(f.weekday.value), hour: Number(f.hour.value),
         send_to_admins: f.send_to_admins.checked, extra_recipients: f.extra_recipients.value.trim(), ai_summary: f.ai_summary.checked } });
       toast('Report schedule saved');
+      route({ soft: true });
+    },
+    async 'council-launch'(f) {
+      const box = $('#council-live');
+      const members = $$('input[name="members"]:checked', f).map((i) => i.value);
+      const body = {
+        task: f.task.value.trim(),
+        mode: f.mode.value,
+        routing_mode: f.routing_mode.value,
+        member_slugs: members,
+        tz_offset: -new Date().getTimezoneOffset(),
+      };
+      box.hidden = false;
+      box.innerHTML = `<div class="live-trace-head"><span class="spinner"></span><b id="cl-phase">Convening AI Council…</b><span class="spacer"></span><span class="muted small mono" id="cl-id"></span></div>
+        <div class="cm-feed" id="cl-feed" style="margin-top:12px"></div>`;
+      const resp = await fetch('/api/v1/council/sessions/stream', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const reader = resp.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      let doneSess = null;
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const parts = buf.split('\n\n');
+        buf = parts.pop() || '';
+        for (const chunk of parts) {
+          const line = chunk.trim();
+          if (!line.startsWith('data:')) continue;
+          const ev = JSON.parse(line.slice(5).trim());
+          if (ev.type === 'session_start') {
+            const idEl = $('#cl-id'); if (idEl) idEl.textContent = ev.session_id;
+          } else if (ev.type === 'phase') {
+            const pEl = $('#cl-phase'); if (pEl) pEl.textContent = ev.label || ev.phase;
+          } else if (ev.type === 'message') {
+            const feed = $('#cl-feed'); if (feed) feed.insertAdjacentHTML('beforeend', councilMsgCard(ev));
+          } else if (ev.type === 'plan_ready' || ev.type === 'final') {
+            doneSess = ev.session;
+          } else if (ev.type === 'error') {
+            throw new Error(ev.error);
+          }
+        }
+      }
+      if (doneSess) {
+        toast(doneSess.status === 'awaiting_approval' ? `Council plan ready — review & execute ${doneSess.id}` : `Council session ${doneSess.id} completed`);
+        location.hash = `#/council/${encodeURIComponent(doneSess.id)}`;
+      }
+    },
+    async 'council-execute'(f) {
+      const sid = f.dataset.session;
+      const sess = await api(`/council/sessions/${encodeURIComponent(sid)}`);
+      const assigns = (sess.final_plan?.assignments || []).map((a, idx) => {
+        const mSlug = f[`member_${idx}`] ? f[`member_${idx}`].value : a.assigned_member;
+        const mObj = (councilCache?.members || []).find((x) => x.slug === mSlug);
+        const pid = f[`prov_${idx}`] && f[`prov_${idx}`].value ? Number(f[`prov_${idx}`].value) : null;
+        return {
+          ...a,
+          assigned_member: mSlug,
+          assigned_name: mObj ? mObj.name : a.assigned_name,
+          agent_slug: mObj ? mObj.agent_slug : a.agent_slug,
+          skill_slug: f[`skill_${idx}`] ? f[`skill_${idx}`].value : a.skill_slug,
+          recommended_provider_id: pid,
+          recommended_model: f[`model_${idx}`] ? f[`model_${idx}`].value.trim() : a.recommended_model,
+        };
+      });
+      const box = $('#council-exec-live');
+      if (box) {
+        box.hidden = false;
+        box.innerHTML = `<div class="live-trace-head"><span class="spinner"></span><b id="ce-phase">Executing approved Council plan via AI Harness…</b></div><div class="cm-feed" id="ce-feed" style="margin-top:12px"></div>`;
+      }
+      const resp = await fetch(`/api/v1/council/sessions/${encodeURIComponent(sid)}/execute/stream`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ plan: { ...sess.final_plan, assignments: assigns }, tz_offset: -new Date().getTimezoneOffset() }),
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const reader = resp.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const parts = buf.split('\n\n');
+        buf = parts.pop() || '';
+        for (const chunk of parts) {
+          const line = chunk.trim();
+          if (!line.startsWith('data:')) continue;
+          const ev = JSON.parse(line.slice(5).trim());
+          if (ev.type === 'phase') { const p = $('#ce-phase'); if (p) p.textContent = ev.label || ev.phase; }
+          else if (ev.type === 'message') { const fd = $('#ce-feed'); if (fd) fd.insertAdjacentHTML('beforeend', councilMsgCard(ev)); }
+          else if (ev.type === 'error') throw new Error(ev.error);
+        }
+      }
+      toast(`Council session ${sid} completed`);
+      route({ soft: true });
+    },
+    async 'council-member'(f) {
+      const slug = f.dataset.slug;
+      const fb = (f.fallback_text.value || '').split('\n').map((l) => l.trim()).filter(Boolean).map((line) => {
+        const [p, ...rest] = line.split(':');
+        if (rest.length) return { provider_id: p.trim() ? Number(p.trim()) : null, model: rest.join(':').trim() };
+        return { provider_id: null, model: p.trim() };
+      });
+      await api(`/council/members/${encodeURIComponent(slug)}`, {
+        method: 'PUT',
+        body: {
+          name: f.name.value.trim(),
+          agent_slug: f.agent_slug.value,
+          specialty: f.specialty.value.trim(),
+          provider_id: f.provider_id.value ? Number(f.provider_id.value) : null,
+          model_name: f.model_name.value.trim(),
+          fallback_chain: fb,
+        },
+      });
+      closeModal();
+      toast('Council seat updated');
       route({ soft: true });
     },
     async 'harness-launch'(f) {
@@ -4506,6 +4902,11 @@ Authorization: Bearer &lt;token&gt;
   };
 
   const changes = {
+    async 'council-member-toggle'(el) {
+      await api(`/council/members/${encodeURIComponent(el.dataset.slug)}`, { method: 'PUT', body: { enabled: el.checked } });
+      toast(el.checked ? 'Council seat enabled' : 'Council seat disabled');
+      route({ soft: true });
+    },
     async 'harness-skill-toggle'(el) {
       const s = (harnessCache && harnessCache.skills || []).find((x) => x.slug === el.dataset.slug);
       if (!s) return;
