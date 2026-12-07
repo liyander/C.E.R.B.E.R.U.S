@@ -546,7 +546,9 @@
       <div class="page-head"><div><h1>${title}</h1>${sub ? `<p>${sub}</p>` : ''}</div><div class="row">${actions || ''}</div></div>
       ${body}
     </div>`;
-  const empty = (title, text, extra = '', ic = 'inbox') => `<div class="card empty">${icon(ic, 34)}<h3>${title}</h3><div>${text}</div>${extra}</div>`;
+  const empty = (title, text, extra = '', ic = 'inbox') => `<div class="card empty-state">
+    <span class="empty-symbol" aria-hidden="true">${icon(ic, 20)}</span>
+    <div class="empty-copy"><h3>${title}</h3><p>${text}</p>${extra}</div></div>`;
 
   const incidentTable = (list, withStatus) => `<div class="card"><div class="table-scroll"><table>
     <tr><th data-sort="text">Incident</th>${withStatus ? '<th data-sort="text">Status</th>' : ''}<th data-sort="num">Severity</th><th data-sort="text">Asset</th><th data-sort="text">Source IP</th><th data-sort="num">Events</th><th data-sort="num">Last seen</th></tr>
@@ -1052,7 +1054,7 @@
       ${d.incidents.length ? `<div class="card"><div class="table-scroll"><table class="q-table">
         <tr><th data-sort="num">Priority</th><th data-sort="text">Incident</th><th data-sort="text">AI verdict</th><th data-sort="text">Status</th><th data-sort="text">Owner</th><th data-sort="num">Last seen</th></tr>
         ${rows}</table></div></div>`
-        : empty('Nothing here', status === 'active' ? 'No open incidents in the queue.' : 'No incidents match this view.', '', 'check')}`);
+        : empty(status === 'active' ? 'Queue is clear' : 'No matching incidents', status === 'active' ? 'No open incidents in the queue.' : 'No incidents match this view.', '', 'check')}`);
     return { html, mount: loadSuppressions };
   };
   async function loadSuppressions() {
@@ -1074,7 +1076,7 @@
     return page('Incidents', 'Correlated cases built from events on the same asset and source.',
       `<div class="tabs">${tabs.map(([v, t]) => `<a href="#/incidents?status=${v}" class="${v === status ? 'on' : ''}">${t}</a>`).join('')}</div>`,
       list.length ? incidentTable(list, true)
-        : empty(status === 'active' ? 'No active incidents' : 'Nothing here', status === 'active'
+        : empty(status === 'active' ? 'No active incidents' : 'No matching incidents', status === 'active'
           ? 'Incidents open automatically when events of medium severity or higher arrive.' : 'No incidents with this status.', '', 'check'));
   };
 
@@ -2323,8 +2325,8 @@
       <span class="lr-time">${esc(new Date(l.ts).toLocaleTimeString([], { hour12: false }))}</span>
       <span class="lr-src">${l.labels.host ? `<span class="lr-chip">${esc(l.labels.host)}</span>` : ''}${l.labels.program ? `<span class="lr-chip">${esc(l.labels.program)}</span>` : ''}</span>
       <span class="lr-text">${esc(l.line)}</span></div>`).join('');
-    const nothing = `<div class="empty">${icon('search', 34)}<h3>No log lines found</h3><div>Try a longer time range or fewer filters.</div>
-      <div style="margin-top:14px"><button class="btn" data-action="reload">${icon('retry', 16)} Refresh</button></div></div>`;
+    const nothing = empty('No log lines found', 'Try a longer time range or fewer filters.',
+      '<button class="btn sm" data-action="reload">Refresh logs</button>', 'search');
     const patterns = data.patterns.length ? `<div class="patterns">${data.patterns.map((p) => `<details class="pattern"><summary>
       <span class="pt-n">${p.count}</span><span class="fr-bar"><i style="width:${Math.max(4, (p.count / data.patterns[0].count) * 100)}%"></i></span>
       <span class="pt-text">${esc(p.pattern)}</span><span class="lr-src">${p.host ? `<span class="lr-chip">${esc(p.host)}</span>` : ''}${p.program ? `<span class="lr-chip">${esc(p.program)}</span>` : ''}</span></summary>
@@ -3842,12 +3844,23 @@ Authorization: Bearer &lt;token&gt;
     const nowTiles = Object.entries(d.metrics).map(([k, m]) => ({ label: k === 'incident' ? 'Worst new incident' : `Now: ${m.label.toLowerCase()}`, value: `${d.now[k] || 0}${m.unit}`, icon: { threat_level: 'gauge', forecast: 'radar', risk: 'shield', incident: 'alert' }[k], hint: (d.top[k] || 'nothing right now').slice(0, 60) }));
     const history = d.history.map((h) => `<tr><td class="nowrap">${agoCell(h.sent_at)}</td><td>${esc(h.rule_name)}${h.test ? ' <span class="badge">test</span>' : ''}</td><td class="wrap">${esc(h.title)}</td>
       <td class="nowrap">${h.value}</td><td class="wrap muted small">${esc(h.recipients || '—')}</td><td>${h.status === 'sent' ? '<span class="badge ok">sent</span>' : `<span class="badge critical" title="${esc(h.status)}">failed</span>`}</td></tr>`).join('');
-    return page('Threat alerts', 'Choose a threshold and who to email. When a threat measure crosses it, those people get an email straight away.',
-      `<a class="btn primary" href="#/threat-alerts/new">${icon('plus', 16)} New rule</a>`,
+    const firstRule = `<div class="card rule-start">
+      <div class="rule-intro"><span class="empty-symbol" aria-hidden="true">${icon('bell', 20)}</span>
+        <div class="empty-copy"><h3>Create your first alert rule</h3>
+          <p>Choose a metric, a threshold and the people who should receive an email.</p>
+          <a class="btn sm" href="#/threat-alerts/new">Create custom rule</a></div></div>
+      <section class="rule-preview" aria-label="Recommended rule">
+        <h4>Recommended rule</h4><h3>High threat level</h3>
+        <dl><div><dt>Trigger</dt><dd>Overall threat level &ge; 70</dd></div>
+          <div><dt>Notify</dt><dd>Admins with verified email</dd></div>
+          <div><dt>Cooldown</dt><dd>6 hours</dd></div></dl>
+        <button class="btn primary sm" data-action="rule-recommended">${icon('plus', 15)} Add recommended rule</button>
+      </section></div>`;
+    return page('Threat alerts', 'Manage email alerts for changes in threat level, risk and incident severity.',
+      rules ? `<a class="btn primary" href="#/threat-alerts/new">${icon('plus', 16)} New rule</a>` : '',
       `${d.email_ready ? '' : '<div class="callout">Email is not set up yet, so alerts cannot be sent. Set it up under <a href="#/integrations">Integrations</a>.</div>'}
       <div class="stats app-stats" style="--n:4">${nowTiles.map(appTile).join('')}</div>
-      ${rules ? `<div class="rule-list">${rules}</div>` : empty('No alert rules yet', 'A rule emails the people you choose when a threat measure goes over your threshold. A good start: email the admins when the overall threat level reaches 70.',
-        `<div class="row" style="margin-top:14px;justify-content:center"><button class="btn primary" data-action="rule-recommended">${icon('bell', 16)} Add the recommended rule</button><a class="btn" href="#/threat-alerts/new">Make my own</a></div>`, 'bell')}
+      ${rules ? `<div class="rule-list">${rules}</div>` : firstRule}
       <div class="card srv-history"><div class="srv-history-head"><h2>Sent alerts</h2></div>
         ${history ? `<div class="table-scroll"><table><tr><th>When</th><th>Rule</th><th>What</th><th>Value</th><th>To</th><th>Status</th></tr>${history}</table></div>` : '<p class="muted srv-foot">Nothing sent yet.</p>'}</div>`);
   };
