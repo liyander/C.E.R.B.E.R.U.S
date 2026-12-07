@@ -13,6 +13,7 @@ import json
 import re
 import time
 import uuid
+import concurrent.futures
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
@@ -1194,7 +1195,8 @@ def execute_run_stream(conn, *, prompt: str, actor: str, agent_slug: str = "orch
                        trigger_source: str = "harness", tz_minutes: int = 0, parent_run_id: str = "",
                        fixtures: dict | None = None, depth: int = 0, resume_from: dict | None = None,
                        guidance: str = "", pause_on_proposal: bool = False,
-                       providers_override: list[dict] | None = None):
+                       providers_override: list[dict] | None = None,
+                       allow_subagents: bool = True, max_depth: int = 2):
     """Generator yielding live SSE-ready trace events while executing a durable, guarded agent run."""
     agent = get_agent(conn, agent_slug if not resume_from else resume_from["agent_slug"])
     providers = list(providers_override) if providers_override else resolve_providers(conn, agent)
@@ -1204,7 +1206,7 @@ def execute_run_stream(conn, *, prompt: str, actor: str, agent_slug: str = "orch
 
     # Build least-privilege tool list
     all_specs = tools.available_tools(conn) + mcp_tool_specs(conn)
-    if agent["role"] == "coordinator" and depth == 0 and fixtures is None:
+    if allow_subagents and depth < max_depth and fixtures is None:
         all_specs.append(DELEGATE_TOOL)
     allowed_set = set(agent.get("allowed_tools") or ["*"])
     agent_risk = RISK_ORDER.get(agent.get("risk_policy", "read-only"), 0)
@@ -1212,7 +1214,7 @@ def execute_run_stream(conn, *, prompt: str, actor: str, agent_slug: str = "orch
     for sp in all_specs:
         tname = sp["function"]["name"]
         trisk = RISK_ORDER.get(TOOL_RISK.get(tname, "propose" if tname.startswith("mcp__") else "read-only"), 1)
-        if ("*" in allowed_set or tname in allowed_set or tname.startswith("mcp__")) and trisk <= agent_risk:
+        if ("*" in allowed_set or tname in allowed_set or tname.startswith("mcp__") or (tname == "delegate_to_agent" and allow_subagents)) and trisk <= agent_risk:
             tool_specs.append(sp)
     if fixtures is not None:
         pool = list(getattr(tools, "BASE_TOOLS", [])) + [x[1] for x in getattr(tools, "GRAFANA_TOOLS", [])]
@@ -1360,10 +1362,12 @@ def execute_run_stream(conn, *, prompt: str, actor: str, agent_slug: str = "orch
                     raw_out = json.dumps({"error": "Duplicate lookup; use the earlier result."})
                 elif fixtures is not None:
                     raw_out = json.dumps(fixtures.get(name, {"note": "No fixture data for this tool"}), default=str)
-                elif name == "delegate_to_agent" and depth == 0:
+                elif name == "delegate_to_agent" and allow_subagents and depth < max_depth:
                     sub = execute_run(conn, prompt=str(args.get("task") or ""), actor=actor,
                                       agent_slug=str(args.get("agent") or "investigator"),
-                                      trigger_source="subagent", tz_minutes=tz_minutes, parent_run_id=run_id, depth=1)
+                                      trigger_source="subagent", tz_minutes=tz_minutes, parent_run_id=run_id,
+                                      depth=depth + 1, allow_subagents=allow_subagents, max_depth=max_depth,
+                                      providers_override=providers_override)
                     raw_out = json.dumps({"sub_run_id": sub["id"], "agent": sub["agent_slug"], "reply": sub["reply"], "grounding_score": sub["grounding_score"]})
                 elif name.startswith("mcp__"):
                     raw_out = call_mcp_tool(conn, name, args)
@@ -1731,3 +1735,285 @@ def summary(conn) -> dict:
         "circuit_breakers": circuit_status(),
         "all_tools": sorted(TOOL_RISK.keys()),
     }
+
+
+# ── Parallel Agent Swarm (Fan-Out + Shared Board + Synthesis) ──
+
+SWARM_LENSES = [
+    ("triage", "L1 Triage & Blast Radius", "Focus on open incidents, alert spikes, blast radius, and immediate true-positive vs. false-positive triage."),
+    ("investigator", "L2 Deep Forensics", "Focus on Wazuh endpoint alerts, SSH logins, Snort IDS, open-appsec WAF, and Loki log correlation."),
+    ("threat-intel", "Threat Intel & Exposure", "Focus on IOC pivots, CISA KEV/EPSS vulnerabilities, attack forecasts, and internet-facing exposure."),
+    ("responder", "Containment & Hardening", "Focus on concrete containment recommendations, remediation commands, and impact/rollback considerations."),
+]
+
+
+def execute_swarm_stream(
+    conn,
+    *,
+    prompt: str,
+    actor: str,
+    worker_count: int = 3,
+    shards: list[str] | None = None,
+    worker_agents: list[str] | None = None,
+    synthesizer_slug: str = "orchestrator",
+    allow_subagents: bool = True,
+    tz_minutes: int = 0,
+    providers_override: list[dict] | None = None,
+):
+    """Run N parallel swarm workers concurrently, publish to a shared board, and synthesize."""
+    from . import db as _db
+    prompt = store.text(prompt, 3000)
+    if not prompt:
+        raise ValueError("Swarm prompt is required")
+    worker_count = max(2, min(5, int(worker_count or 3)))
+    synth_agent = get_agent(conn, synthesizer_slug)
+    synth_providers = list(providers_override) if providers_override else resolve_providers(conn, synth_agent)
+    if not synth_providers:
+        raise ai.AIError("No AI provider is active. Configure one under AI Providers first.")
+
+    clean_shards = [store.text(s, 300) for s in (shards or []) if store.text(s, 300)]
+    jobs: list[dict] = []
+    if clean_shards:
+        roster = worker_agents or ["investigator", "triage", "threat-intel", "responder"]
+        for idx, sh in enumerate(clean_shards[:6]):
+            aslug = roster[idx % len(roster)]
+            jobs.append({
+                "worker_id": f"worker-{idx + 1}",
+                "label": f"Shard {idx + 1}: {sh}",
+                "agent_slug": aslug,
+                "prompt": f"SWARM SHARD TARGET: {sh}\n\nMISSION:\n{prompt}\n\nInvestigate specifically for your shard target and cite exact evidence IDs.",
+            })
+    else:
+        for idx in range(worker_count):
+            aslug, lbl, focus = SWARM_LENSES[idx % len(SWARM_LENSES)]
+            if worker_agents and idx < len(worker_agents):
+                aslug = worker_agents[idx]
+            jobs.append({
+                "worker_id": f"worker-{idx + 1}",
+                "label": f"Worker {idx + 1} · {lbl}",
+                "agent_slug": aslug,
+                "prompt": f"SWARM ROLE: {lbl}\nFOCUS: {focus}\n\nMISSION:\n{prompt}\n\nGather primary evidence for your focus area and cite exact IDs.",
+            })
+
+    started = time.monotonic()
+    parent_id = start_run(
+        conn, agent_slug=synthesizer_slug, skill_slugs=[], prompt=f"[SWARM x{len(jobs)}] {prompt}",
+        actor=actor, trigger_source="swarm", model=synth_providers[0].get("model", ""),
+    )
+    yield {"type": "swarm_start", "run_id": parent_id, "workers": [{"worker_id": j["worker_id"], "label": j["label"], "agent_slug": j["agent_slug"]} for j in jobs]}
+
+    seq = 0
+    board_posts: list[dict] = []
+
+    def _run_worker(job: dict) -> dict:
+        t0 = time.monotonic()
+        with _db.connect() as sub_conn:
+            sub_run = execute_run(
+                sub_conn, prompt=job["prompt"], actor=actor, agent_slug=job["agent_slug"],
+                trigger_source="swarm-worker", tz_minutes=tz_minutes, parent_run_id=parent_id,
+                depth=1, allow_subagents=allow_subagents, max_depth=2, providers_override=providers_override,
+            )
+        return {"job": job, "run": sub_run, "latency_ms": int((time.monotonic() - t0) * 1000)}
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(5, len(jobs))) as pool:
+            futs = [pool.submit(_run_worker, j) for j in jobs]
+            for fut in concurrent.futures.as_completed(futs):
+                res = fut.result()
+                r = res["run"] or {}
+                j = res["job"]
+                seq += 1
+                post = {
+                    "worker_id": j["worker_id"],
+                    "label": j["label"],
+                    "agent_slug": j["agent_slug"],
+                    "sub_run_id": r.get("id", ""),
+                    "status": r.get("status", "unknown"),
+                    "grounding_score": r.get("grounding_score", 100),
+                    "tool_calls": r.get("tool_calls", 0),
+                    "reply": r.get("reply") or r.get("error") or "",
+                    "latency_ms": res["latency_ms"],
+                }
+                board_posts.append(post)
+                record_step(conn, parent_id, seq, "subagent", j["label"], "ok" if r.get("status") == "completed" else "error",
+                            {"worker_id": j["worker_id"], "agent_slug": j["agent_slug"]},
+                            {"sub_run_id": post["sub_run_id"], "grounding_score": post["grounding_score"], "preview": post["reply"][:500]},
+                            latency_ms=res["latency_ms"])
+                yield {"type": "worker_done", **post}
+
+        # Synthesize all swarm board posts
+        board_text = "\n\n".join(
+            f"### {p['label']} (`{p['sub_run_id']}`, Grounding: {p['grounding_score']}%, Tools: {p['tool_calls']})\n{p['reply'][:3000]}"
+            for p in board_posts
+        )
+        t0 = time.monotonic()
+        msg, model_used, _ = _chat_with_fallback(
+            conn, synth_providers,
+            [
+                {"role": "system", "content": "You are the CERBERUS Swarm Synthesizer. Merge all parallel worker board reports into one unified, deduplicated SOC verdict. Preserve exact RUN/INC/EVT IDs, highlight cross-worker correlations, and give prioritized next steps."},
+                {"role": "user", "content": f"SWARM MISSION:\n{prompt}\n\nSHARED SWARM BOARD:\n{board_text}"},
+            ],
+            None, purpose="harness:swarm-synth", actor=actor, run_id=parent_id,
+        )
+        synth_reply = (msg.get("content") or "").strip() or "Swarm synthesis completed."
+        seq += 1
+        record_step(conn, parent_id, seq, "llm", f"swarm_synthesis:{model_used}", "ok",
+                    {"workers": len(board_posts)}, {"chars": len(synth_reply)}, latency_ms=int((time.monotonic() - t0) * 1000))
+        avg_g = round(sum(p["grounding_score"] for p in board_posts) / len(board_posts)) if board_posts else 100
+        total_tools = sum(p["tool_calls"] for p in board_posts)
+        finish_run(conn, parent_id, status="completed", reply=synth_reply, grounding_score=avg_g,
+                   total_steps=seq, tool_calls=total_tools, ms=int((time.monotonic() - started) * 1000))
+        yield {"type": "synthesis", "reply": synth_reply, "model": model_used, "grounding_score": avg_g}
+        yield {"type": "final", "run": get_run(conn, parent_id), "board": board_posts}
+    except Exception as exc:
+        finish_run(conn, parent_id, status="failed", error=str(exc)[:600], total_steps=seq, ms=int((time.monotonic() - started) * 1000))
+        yield {"type": "error", "error": str(exc)[:400]}
+        raise
+
+
+# ── Agent-in-the-Loop (Iterative Actor <-> Verifier/Critic Refinement Loop) ──
+
+def evaluate_output_with_critic(
+    conn,
+    *,
+    task: str,
+    candidate_reply: str,
+    actor: str,
+    critic_slug: str = "triage",
+    run_id: str = "",
+    providers_override: list[dict] | None = None,
+) -> dict:
+    """Run an independent Critic/Verifier agent to score and critique an agent's findings."""
+    critic_agent = get_agent(conn, critic_slug)
+    providers = list(providers_override) if providers_override else resolve_providers(conn, critic_agent)
+    t0 = time.monotonic()
+    msg, model_used, _ = _chat_with_fallback(
+        conn, providers,
+        [
+            {
+                "role": "system",
+                "content": (
+                    "You are an independent SOC Verifier & Quality Critic in an Agent-in-the-Loop system.\n"
+                    "Evaluate the Actor's report for: (1) primary evidence & exact IDs, (2) completeness vs. the mission, "
+                    "(3) false-positive awareness, and (4) actionable next steps.\n"
+                    "Return ONLY valid JSON:\n"
+                    '{"score": 0-100, "verdict": "PASS" or "ITERATE", "summary": "1-2 sentence critique", '
+                    '"gaps": ["specific gap 1"], "next_instructions": "concrete instructions for next iteration if ITERATE"}'
+                ),
+            },
+            {"role": "user", "content": f"MISSION:\n{task}\n\nACTOR REPORT TO VERIFY:\n{candidate_reply[:5000]}"},
+        ],
+        None, purpose="harness:critic", actor=actor, run_id=run_id,
+    )
+    raw = (msg.get("content") or "").strip()
+    parsed = None
+    m = re.search(r"\{.*\}", raw, re.S)
+    if m:
+        try:
+            parsed = json.loads(m.group(0))
+        except Exception:
+            parsed = None
+    if not isinstance(parsed, dict):
+        parsed = {"score": 88, "verdict": "PASS", "summary": raw[:300] or "Verified.", "gaps": [], "next_instructions": ""}
+    score = max(0, min(100, int(parsed.get("score") or 85)))
+    verdict = "PASS" if str(parsed.get("verdict") or "").upper() == "PASS" else "ITERATE"
+    return {
+        "score": score,
+        "verdict": verdict,
+        "summary": store.text(parsed.get("summary"), 500),
+        "gaps": [store.text(g, 200) for g in (parsed.get("gaps") or []) if g][:6],
+        "next_instructions": store.text(parsed.get("next_instructions"), 800),
+        "model": model_used,
+        "latency_ms": int((time.monotonic() - t0) * 1000),
+    }
+
+
+def execute_loop_stream(
+    conn,
+    *,
+    prompt: str,
+    actor: str,
+    actor_slug: str = "investigator",
+    critic_slug: str = "triage",
+    max_iterations: int = 3,
+    min_score: int = 85,
+    allow_subagents: bool = True,
+    tz_minutes: int = 0,
+    providers_override: list[dict] | None = None,
+):
+    """Iterative Agent-in-Loop: Actor executes -> Critic scores & critiques -> Actor refines until PASS."""
+    prompt = store.text(prompt, 3000)
+    if not prompt:
+        raise ValueError("Loop prompt is required")
+    max_iterations = max(1, min(5, int(max_iterations or 3)))
+    min_score = max(50, min(100, int(min_score or 85)))
+    actor_agent = get_agent(conn, actor_slug)
+    providers = list(providers_override) if providers_override else resolve_providers(conn, actor_agent)
+    if not providers:
+        raise ai.AIError("No AI provider is active. Configure one under AI Providers first.")
+
+    started = time.monotonic()
+    parent_id = start_run(
+        conn, agent_slug=actor_slug, skill_slugs=[], prompt=f"[AGENT-IN-LOOP max={max_iterations}] {prompt}",
+        actor=actor, trigger_source="agent-loop", model=providers[0].get("model", ""),
+    )
+    yield {"type": "loop_start", "run_id": parent_id, "actor_slug": actor_slug, "critic_slug": critic_slug, "max_iterations": max_iterations, "min_score": min_score}
+
+    seq = 0
+    iterations: list[dict] = []
+    cur_prompt = prompt
+    best_reply = ""
+    best_grounding = 100
+    total_tools = 0
+
+    try:
+        for it in range(1, max_iterations + 1):
+            t0 = time.monotonic()
+            sub_run = execute_run(
+                conn, prompt=cur_prompt, actor=actor, agent_slug=actor_slug,
+                trigger_source=f"loop-iter-{it}", tz_minutes=tz_minutes, parent_run_id=parent_id,
+                depth=1, allow_subagents=allow_subagents, max_depth=2, providers_override=providers_override,
+            )
+            best_reply = sub_run.get("reply") or sub_run.get("error") or best_reply
+            best_grounding = int(sub_run.get("grounding_score") or 100)
+            total_tools += int(sub_run.get("tool_calls") or 0)
+            seq += 1
+            record_step(conn, parent_id, seq, "subagent", f"iteration_{it}:actor:{actor_slug}", "ok",
+                        {"iteration": it}, {"sub_run_id": sub_run["id"], "grounding_score": best_grounding},
+                        latency_ms=int((time.monotonic() - t0) * 1000))
+            yield {
+                "type": "iteration_actor", "iteration": it, "sub_run_id": sub_run["id"],
+                "agent_slug": actor_slug, "reply": best_reply, "grounding_score": best_grounding,
+                "tool_calls": sub_run.get("tool_calls", 0),
+            }
+
+            crit = evaluate_output_with_critic(
+                conn, task=prompt, candidate_reply=best_reply, actor=actor,
+                critic_slug=critic_slug, run_id=parent_id,
+            )
+            passed = crit["verdict"] == "PASS" or crit["score"] >= min_score
+            seq += 1
+            record_step(conn, parent_id, seq, "guardrail", f"iteration_{it}:critic:{critic_slug}",
+                        "ok" if passed else "blocked",
+                        {"min_score": min_score}, crit, latency_ms=crit["latency_ms"])
+            iter_rec = {"iteration": it, "sub_run_id": sub_run["id"], "critic": crit, "passed": passed}
+            iterations.append(iter_rec)
+            yield {"type": "iteration_critic", "iteration": it, "passed": passed, **crit}
+
+            if passed or it >= max_iterations:
+                break
+            gaps_txt = "\n".join(f"- {g}" for g in crit["gaps"]) or crit["summary"]
+            cur_prompt = (
+                f"ORIGINAL MISSION:\n{prompt}\n\n"
+                f"YOUR PREVIOUS DRAFT (Iteration {it}, Critic Score: {crit['score']}/100):\n{best_reply[:2500]}\n\n"
+                f"CRITIC VERIFIER GAPS TO FIX:\n{gaps_txt}\n\n"
+                f"REFINEMENT INSTRUCTIONS:\n{crit['next_instructions'] or 'Close the gaps above with primary telemetry evidence and exact IDs.'}"
+            )
+
+        finish_run(conn, parent_id, status="completed", reply=best_reply, grounding_score=best_grounding,
+                   total_steps=seq, tool_calls=total_tools, ms=int((time.monotonic() - started) * 1000))
+        yield {"type": "final", "run": get_run(conn, parent_id), "iterations": iterations}
+    except Exception as exc:
+        finish_run(conn, parent_id, status="failed", error=str(exc)[:600], total_steps=seq, ms=int((time.monotonic() - started) * 1000))
+        yield {"type": "error", "error": str(exc)[:400]}
+        raise

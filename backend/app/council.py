@@ -565,6 +565,12 @@ def _execute_plan_core(
     routing_mode = session.get("routing_mode") or "council_decides"
     plan = plan_override or session.get("final_plan") or {}
     assignments = plan.get("assignments") or []
+    opts = plan.get("_options") or {}
+    enable_swarm = bool(opts.get("enable_swarm", False))
+    swarm_workers = max(2, min(4, int(opts.get("swarm_workers") or 2)))
+    allow_subagents = bool(opts.get("allow_subagents", True))
+    enable_loop = bool(opts.get("enable_loop", False))
+    max_loop_rounds = max(1, min(3, int(opts.get("max_loop_rounds") or 2)))
 
     if plan_override:
         conn.execute(
@@ -573,7 +579,8 @@ def _execute_plan_core(
         )
     conn.execute("UPDATE council_sessions SET status = 'executing' WHERE id = ?", (session_id,))
     conn.commit()
-    yield {"type": "phase", "phase": "executing", "label": f"Executing {len(assignments)} assigned task(s) via AI Harness…"}
+    mode_tag = f" (Swarm ×{swarm_workers})" if enable_swarm else ""
+    yield {"type": "phase", "phase": "executing", "label": f"Executing {len(assignments)} assigned task(s){mode_tag} via AI Harness…"}
 
     # Group assignments by parallel_group preserving order
     waves: list[tuple[str, list[dict]]] = []
@@ -597,20 +604,47 @@ def _execute_plan_core(
                 recommended_model=assign.get("recommended_model", ""),
                 routing_mode=routing_mode,
             )
-            run = harness.execute_run(
-                sub_conn,
-                prompt=assign["prompt"],
-                actor=actor,
-                agent_slug=assign.get("agent_slug") or (m["agent_slug"] if m else "orchestrator"),
-                skill_slug=assign.get("skill_slug") or "",
-                trigger_source="council",
-                tz_minutes=tz_minutes,
-                providers_override=chain,
-            )
+            aslug = assign.get("agent_slug") or (m["agent_slug"] if m else "orchestrator")
+            if enable_swarm:
+                run = None
+                for ev in harness.execute_swarm_stream(
+                    sub_conn,
+                    prompt=assign["prompt"],
+                    actor=actor,
+                    worker_count=swarm_workers,
+                    synthesizer_slug=aslug,
+                    allow_subagents=allow_subagents,
+                    tz_minutes=tz_minutes,
+                    providers_override=chain,
+                ):
+                    if ev.get("type") == "final":
+                        run = ev.get("run")
+            else:
+                run = harness.execute_run(
+                    sub_conn,
+                    prompt=assign["prompt"],
+                    actor=actor,
+                    agent_slug=aslug,
+                    skill_slug=assign.get("skill_slug") or "",
+                    trigger_source="council",
+                    tz_minutes=tz_minutes,
+                    providers_override=chain,
+                    allow_subagents=allow_subagents,
+                    max_depth=2,
+                )
+            children = []
+            if run and run.get("id"):
+                full = harness.get_run(sub_conn, run["id"])
+                children = [
+                    {"id": c["id"], "agent_slug": c["agent_slug"], "status": c["status"], "grounding_score": c.get("grounding_score", 100)}
+                    for c in (full.get("children") or [])
+                ] if full else []
         return {
             "assignment": assign,
             "member": m,
             "run": run,
+            "children": children,
+            "swarm": enable_swarm,
             "provider_name": chain[0]["name"] if chain else "",
             "latency_ms": int((time.monotonic() - t0) * 1000),
         }
@@ -651,6 +685,8 @@ def _execute_plan_core(
                     "policy_blocks": run.get("policy_blocks", 0),
                     "skill_slugs": run.get("skill_slugs", []),
                     "wave": wave_name,
+                    "swarm": item.get("swarm", False),
+                    "subagents": item.get("children") or [],
                 },
                 run_id=run.get("id", ""),
                 latency_ms=item["latency_ms"],
@@ -707,6 +743,78 @@ def _execute_plan_core(
         latency_ms=int((time.monotonic() - t0) * 1000),
     )
 
+    # Optional Phase 5: Agent-in-the-Loop Critic Verification & Refinement
+    if enable_loop:
+        for lround in range(1, max_loop_rounds + 1):
+            yield {"type": "phase", "phase": "critic", "label": f"Agent-in-Loop Critic verifying synthesis (round {lround}/{max_loop_rounds})…"}
+            critic_member = member_by_slug.get("triage") or orchestrator
+            critic_chain = resolve_member_chain(conn, critic_member, routing_mode=routing_mode)
+            crit = harness.evaluate_output_with_critic(
+                conn,
+                task=session["task"],
+                candidate_reply=synth_text,
+                actor=actor,
+                critic_slug=critic_member["agent_slug"],
+                run_id=session_id,
+                providers_override=critic_chain,
+            )
+            passed = crit["verdict"] == "PASS" or crit["score"] >= 85
+            seq += 1
+            gaps_md = "\n".join(f"- {g}" for g in crit["gaps"])
+            crit_body = f"**Verdict: {crit['verdict']} ({crit['score']}/100)**\n\n{crit['summary']}" + (f"\n\n**Gaps identified:**\n{gaps_md}" if gaps_md else "")
+            yield _record_msg(
+                conn,
+                session_id=session_id,
+                seq=seq,
+                phase="critic",
+                speaker_slug="critic",
+                speaker_name=f"Agent-in-Loop Critic (Round {lround})",
+                speaker_role="member",
+                provider_name=critic_chain[0]["name"] if critic_chain else "",
+                model_used=crit["model"],
+                content=crit_body,
+                metadata={"score": crit["score"], "verdict": crit["verdict"], "passed": passed, "round": lround},
+                latency_ms=crit["latency_ms"],
+            )
+            if passed or lround >= max_loop_rounds:
+                break
+            # Dispatch targeted refinement pass via Harness
+            yield {"type": "phase", "phase": "executing", "label": f"Agent-in-Loop refining gaps (round {lround + 1})…"}
+            t_ref = time.monotonic()
+            ref_run = harness.execute_run(
+                conn,
+                prompt=(
+                    f"ORIGINAL COUNCIL MISSION:\n{session['task']}\n\n"
+                    f"CURRENT SYNTHESIS (Critic Score {crit['score']}/100):\n{synth_text[:2800]}\n\n"
+                    f"CRITIC GAPS TO CLOSE:\n{gaps_md or crit['summary']}\n\n"
+                    f"INSTRUCTIONS:\n{crit['next_instructions'] or 'Verify missing telemetry and produce a refined, complete report.'}"
+                ),
+                actor=actor,
+                agent_slug=orchestrator["agent_slug"],
+                trigger_source="council-loop",
+                tz_minutes=tz_minutes,
+                providers_override=orch_chain,
+                allow_subagents=allow_subagents,
+                max_depth=2,
+            )
+            synth_text = ref_run.get("reply") or synth_text
+            seq += 1
+            yield _record_msg(
+                conn,
+                session_id=session_id,
+                seq=seq,
+                phase="synthesis",
+                speaker_slug=orchestrator["slug"],
+                speaker_name=f"{orchestrator['name']} (Refined Round {lround + 1})",
+                speaker_role="orchestrator",
+                provider_name=orch_chain[0]["name"] if orch_chain else "",
+                model_used=ref_run.get("model", ""),
+                content=synth_text,
+                metadata={"grounding_score": ref_run.get("grounding_score", 100), "round": lround + 1},
+                run_id=ref_run.get("id", ""),
+                latency_ms=int((time.monotonic() - t_ref) * 1000),
+            )
+
     grounding_scores = [int(r["run"].get("grounding_score", 100)) for r in exec_results if r.get("run")]
     avg_g = round(sum(grounding_scores) / len(grounding_scores)) if grounding_scores else 100
     total_tokens = sum(int(r["run"].get("total_tokens", 0)) for r in exec_results if r.get("run"))
@@ -730,6 +838,11 @@ def run_council_stream(
     mode: str = "auto",
     routing_mode: str = "council_decides",
     member_slugs: list[str] | None = None,
+    enable_swarm: bool = False,
+    swarm_workers: int = 2,
+    allow_subagents: bool = True,
+    enable_loop: bool = False,
+    max_loop_rounds: int = 2,
     tz_minutes: int = 0,
 ):
     """Live SSE generator: Deliberation -> Orchestrator Decision -> (Optional Pause) -> Harness Execution -> Synthesis."""
@@ -892,6 +1005,13 @@ def run_council_stream(
             session_id=session_id,
         )
         plan = _normalize_plan(_extract_json(dec_raw), task, active_roster, skills, providers)
+        plan["_options"] = {
+            "enable_swarm": bool(enable_swarm),
+            "swarm_workers": max(2, min(4, int(swarm_workers or 2))),
+            "allow_subagents": bool(allow_subagents),
+            "enable_loop": bool(enable_loop),
+            "max_loop_rounds": max(1, min(3, int(max_loop_rounds or 2))),
+        }
         conn.execute(
             "UPDATE council_sessions SET final_plan_json = ?, ms = ? WHERE id = ?",
             (json.dumps(plan), int((time.monotonic() - started) * 1000), session_id),

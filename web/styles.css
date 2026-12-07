@@ -1775,7 +1775,12 @@ dialog.modal input[type=text] { margin-bottom: 16px; }
   background: linear-gradient(180deg, color-mix(in srgb, var(--accent-soft) 24%, var(--surface)) 0%, var(--surface) 100px);
 }
 .cm-card.cm-phase-execution { border-left-color: var(--info); }
+.cm-card.cm-phase-critic { border-left-color: var(--warn); }
 .cm-card.cm-phase-decision, .cm-card.cm-phase-synthesis { border-left-color: var(--ok); }
+.cm-subagents {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  padding: 9px 16px; border-top: 1px solid var(--line); background: var(--surface-2);
+}
 .cm-head {
   display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap;
   padding: 12px 16px; border-bottom: 1px solid var(--line); background: var(--surface-2);

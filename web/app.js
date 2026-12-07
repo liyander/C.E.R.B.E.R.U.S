@@ -2,6 +2,7 @@
   'use strict';
 
   const $ = (sel, root = document) => root.querySelector(sel);
+  const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
   const app = $('#app');
   const REFRESH_MS = 30000;
   const FIREWALL_REFRESH_MS = 10000;
@@ -2790,11 +2791,12 @@ Authorization: Bearer &lt;token&gt;
 
     const d = await api('/harness');
     harnessCache = d;
-    const tab = ['runs', 'pipelines', 'skills', 'memory', 'triggers', 'agents', 'evals', 'mcp'].includes(params.get('tab')) ? params.get('tab') : 'runs';
+    const tab = ['runs', 'swarm', 'pipelines', 'skills', 'memory', 'triggers', 'agents', 'evals', 'mcp'].includes(params.get('tab')) ? params.get('tab') : 'runs';
     const st = d.stats;
     const admin = isAdmin();
     const tabs = `<nav class="harness-tabs" aria-label="Harness sections">${[
       ['runs', 'play', 'Runs & Live Trace', st.total_runs],
+      ['swarm', 'users', 'Swarm & Loops', 'NEW'],
       ['pipelines', 'activity', 'DAG Pipelines', st.pipelines || 0],
       ['skills', 'spark', 'SOC Skills', `${st.active_skills}/${st.total_skills}`],
       ['memory', 'database', 'SOC Memory', st.memories || 0],
@@ -2840,7 +2842,8 @@ Authorization: Bearer &lt;token&gt;
           <div class="hh-controls">
             <label class="fl" style="min-width:210px"><span>Agent profile</span><select name="agent_slug">${d.agents.map((a) => `<option value="${esc(a.slug)}">${esc(a.name)} (${esc(a.risk_policy)})</option>`).join('')}</select></label>
             <label class="fl" style="min-width:220px"><span>SOC skill</span><select name="skill_slug"><option value="">Auto-match from prompt</option>${d.skills.filter((s) => s.enabled).map((s) => `<option value="${esc(s.slug)}">${esc(s.name)}</option>`).join('')}</select></label>
-            <label class="check" style="margin-left:auto;padding-bottom:6px"><input type="checkbox" name="pause_on_proposal"> Pause at checkpoint on response proposal</label>
+            <label class="check" style="padding-bottom:6px"><input type="checkbox" name="allow_subagents" checked> Allow subagents</label>
+            <label class="check" style="margin-left:auto;padding-bottom:6px"><input type="checkbox" name="pause_on_proposal"> Pause at checkpoint on proposal</label>
           </div>
           <div class="hh-prompt-bar">
             ${icon('spark', 18)}
@@ -2898,6 +2901,52 @@ Authorization: Bearer &lt;token&gt;
           apply();
         });
       };
+    } else if (tab === 'swarm') {
+      body = `<div class="harness-grid" style="grid-template-columns:repeat(auto-fit,minmax(min(100%,460px),1fr))">
+        <section class="card harness-hero" style="margin-bottom:0">
+          <div class="hh-head">
+            <div class="hh-title"><div class="hh-ico">${icon('users', 20)}</div>
+              <div><h2>Parallel Agent Swarm</h2><p>Fan out N specialist workers concurrently across lenses or shards, share findings on a live board, and synthesize.</p></div></div>
+          </div>
+          <form data-form="harness-swarm">
+            <div class="hh-controls">
+              <label class="fl" style="min-width:130px"><span>Workers</span><select name="worker_count"><option value="2">2 parallel workers</option><option value="3" selected>3 parallel workers</option><option value="4">4 parallel workers</option><option value="5">5 parallel workers</option></select></label>
+              <label class="fl" style="flex:1;min-width:200px"><span>Optional shards / targets (comma-separated)</span><input type="text" name="shards" placeholder="e.g. 172.16.3.99, sietlms, open-appsec"></label>
+              <label class="check" style="padding-bottom:6px"><input type="checkbox" name="allow_subagents" checked> Subagents</label>
+            </div>
+            <div class="hh-prompt-bar">
+              ${icon('spark', 18)}
+              <input type="text" name="prompt" required placeholder="e.g. Hunt for lateral movement, SSH brute-force, and WAF bypasses across our fleet">
+              <button class="btn primary">${icon('play', 15)} Launch swarm</button>
+            </div>
+            <div class="form-error" style="margin-top:8px"></div>
+          </form>
+          <div id="harness-swarm-live" hidden style="margin-top:14px"></div>
+        </section>
+
+        <section class="card harness-hero" style="margin-bottom:0">
+          <div class="hh-head">
+            <div class="hh-title"><div class="hh-ico">${icon('activity', 20)}</div>
+              <div><h2>Agent-in-the-Loop (Actor ↔ Critic)</h2><p>Actor investigates via Harness, an independent Critic scores &amp; audits gaps, and the Actor iteratively refines until PASS.</p></div></div>
+          </div>
+          <form data-form="harness-loop">
+            <div class="hh-controls">
+              <label class="fl" style="min-width:165px"><span>Actor agent</span><select name="actor_slug">${d.agents.map((a) => `<option value="${esc(a.slug)}" ${a.slug === 'investigator' ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></label>
+              <label class="fl" style="min-width:165px"><span>Critic / Verifier</span><select name="critic_slug">${d.agents.map((a) => `<option value="${esc(a.slug)}" ${a.slug === 'triage' ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></label>
+              <label class="fl" style="min-width:105px"><span>Max rounds</span><select name="max_iterations"><option value="2">2 rounds</option><option value="3" selected>3 rounds</option><option value="4">4 rounds</option></select></label>
+              <label class="fl" style="min-width:105px"><span>Pass score</span><select name="min_score"><option value="80">≥ 80%</option><option value="85" selected>≥ 85%</option><option value="90">≥ 90%</option></select></label>
+              <label class="check" style="padding-bottom:6px"><input type="checkbox" name="allow_subagents" checked> Subagents</label>
+            </div>
+            <div class="hh-prompt-bar">
+              ${icon('shield', 18)}
+              <input type="text" name="prompt" required placeholder="e.g. Build a fully cited forensic timeline of the latest high-severity incidents">
+              <button class="btn primary">${icon('play', 15)} Start loop</button>
+            </div>
+            <div class="form-error" style="margin-top:8px"></div>
+          </form>
+          <div id="harness-loop-live" hidden style="margin-top:14px"></div>
+        </section>
+      </div>`;
     } else if (tab === 'pipelines') {
       const cards = (d.pipelines || []).map((p) => `<article class="card harness-card">
         <header><div class="hc-head-main"><div class="hc-ico">${icon('activity', 17)}</div><div><h3>${esc(p.name)}</h3><small class="muted">${esc(p.description)}</small></div></div><span class="badge ok">${p.stages.length} stages</span></header>
@@ -3019,21 +3068,24 @@ Authorization: Bearer &lt;token&gt;
     awaiting_approval: 'high', failed: 'critical', cancelled: 'medium',
   };
   const COUNCIL_PHASE_LABEL = {
-    discussion: 'Deliberation', decision: 'Orchestrator Decision', execution: 'Harness Execution', synthesis: 'Final Synthesis',
+    discussion: 'Deliberation', decision: 'Orchestrator Decision', execution: 'Harness Execution', synthesis: 'Final Synthesis', critic: 'Agent-in-Loop Critic',
   };
 
   function councilMsgCard(m) {
     const isOrch = m.speaker_role === 'orchestrator';
     const meta = m.metadata || {};
     const phaseCls = `cm-phase-${String(m.phase || 'discussion').replace(/[^a-z]/g, '')}`;
+    const subagents = Array.isArray(meta.subagents) ? meta.subagents : [];
     return `<article class="cm-card ${isOrch ? 'cm-orch' : ''} ${phaseCls}">
       <header class="cm-head">
         <div class="cm-who">
-          <span class="cm-av ${isOrch ? 'orch' : ''}">${icon(isOrch ? 'cpu' : 'shield', 14)}</span>
+          <span class="cm-av ${isOrch ? 'orch' : ''}">${icon(m.phase === 'critic' ? 'check' : isOrch ? 'cpu' : 'shield', 14)}</span>
           <div>
             <b>${esc(m.speaker_name)}</b>
             <div class="cm-badges">
-              <span class="badge ${m.phase === 'decision' || m.phase === 'synthesis' ? 'ok' : m.phase === 'execution' ? 'info' : ''}">${esc(COUNCIL_PHASE_LABEL[m.phase] || m.phase)}</span>
+              <span class="badge ${m.phase === 'decision' || m.phase === 'synthesis' ? 'ok' : m.phase === 'critic' ? (meta.passed ? 'ok' : 'high') : m.phase === 'execution' ? 'info' : ''}">${esc(COUNCIL_PHASE_LABEL[m.phase] || m.phase)}</span>
+              ${meta.swarm ? '<span class="badge info">Swarm Fan-Out</span>' : ''}
+              ${meta.score !== undefined ? `<span class="badge ${meta.passed ? 'ok' : 'high'}">${meta.verdict || ''} ${meta.score}/100</span>` : ''}
               ${m.model_used ? `<span class="badge mono">${esc(m.provider_name ? `${m.provider_name} / ${m.model_used}` : m.model_used)}</span>` : ''}
               ${m.fallback_used ? `<span class="badge high" title="${esc(m.fallback_note || 'Fallback model used')}">Fallback</span>` : ''}
               ${meta.subtask_id ? `<span class="badge">${esc(meta.subtask_id)}: ${esc(meta.title || '')}</span>` : ''}
@@ -3047,6 +3099,7 @@ Authorization: Bearer &lt;token&gt;
         </div>
       </header>
       <div class="cm-body">${md(m.content || '')}</div>
+      ${subagents.length ? `<div class="cm-subagents"><span class="muted small">Spawned ${meta.swarm ? 'Swarm workers' : 'Subagents'}:</span> ${subagents.map((c) => `<a class="btn sm ghost mono" href="#/harness/${esc(c.id)}">${esc(c.id)} · ${esc(c.agent_slug)} (${c.grounding_score}%)</a>`).join('')}</div>` : ''}
       ${m.fallback_note ? `<div class="cm-fb-note">${icon('alert', 13)} ${esc(m.fallback_note)}</div>` : ''}
     </article>`;
   }
@@ -3140,6 +3193,13 @@ Authorization: Bearer &lt;token&gt;
       const gTone = s.grounding_score >= 90 ? 'ok' : s.grounding_score >= 70 ? 'medium' : 'critical';
       const discMsgs = (s.messages || []).filter((m) => m.phase === 'discussion' || m.phase === 'decision');
       const execMsgs = (s.messages || []).filter((m) => m.phase === 'execution');
+      const criticMsgs = (s.messages || []).filter((m) => m.phase === 'critic');
+      const opts = s.final_plan?._options || {};
+      const optPills = [
+        opts.enable_swarm ? `<span class="badge info">Swarm ×${opts.swarm_workers || 2}</span>` : '',
+        opts.allow_subagents !== false ? '<span class="badge ok">Subagents enabled</span>' : '',
+        opts.enable_loop ? `<span class="badge high">Agent-in-Loop (${opts.max_loop_rounds || 2} rounds)</span>` : '',
+      ].filter(Boolean).join('');
       return page(`Council ${esc(s.id)}`, `${esc(s.routing_mode === 'council_decides' ? 'Council-routed models' : 'User-pinned models')} · ${esc(s.actor || 'analyst')} · ${ago(s.created_at)}`,
         `<a class="btn" href="#/council">${icon('users', 15)} All sessions</a>`,
         `${modelDatalist}
@@ -3147,14 +3207,16 @@ Authorization: Bearer &lt;token&gt;
           <div class="card stat kpi still t-${COUNCIL_STATUS_TONE[s.status] || ''}"><div class="kpi-top"><span>Status</span><div class="ico">${icon('activity', 16)}</div></div><b class="raw stat-text">${esc(s.status.replace('_', ' '))}</b><small>${s.ms ? `${(s.ms / 1000).toFixed(1)}s total` : 'In progress'}</small></div>
           <div class="card stat kpi still t-${gTone}"><div class="kpi-top"><span>Avg grounding</span><div class="ico">${icon('shield', 16)}</div></div><b>${s.grounding_score}%</b><small>Verified via AI Harness</small></div>
           <div class="card stat kpi still"><div class="kpi-top"><span>Subtasks executed</span><div class="ico">${icon('cpu', 16)}</div></div><b>${execMsgs.length} / ${(s.final_plan?.assignments || []).length}</b><small>Full Harness guardrails active</small></div>
-          <div class="card stat kpi still"><div class="kpi-top"><span>Tokens used</span><div class="ico">${icon('gauge', 16)}</div></div><b>${(s.total_tokens || 0).toLocaleString()}</b><small>${discMsgs.length} deliberation turns</small></div>
+          <div class="card stat kpi still"><div class="kpi-top"><span>Tokens used</span><div class="ico">${icon('gauge', 16)}</div></div><b>${(s.total_tokens || 0).toLocaleString()}</b><small>${discMsgs.length} deliberation · ${criticMsgs.length} critic</small></div>
         </div>
-        <div class="card card-pad" style="margin-bottom:16px"><h2>Council Mission</h2><p style="margin:6px 0 0;font-size:14.5px;white-space:pre-wrap">${esc(s.task)}</p></div>
+        <div class="card card-pad" style="margin-bottom:16px"><div class="section-head" style="margin-bottom:6px"><h2>Council Mission</h2><div class="row">${optPills}</div></div><p style="margin:0;font-size:14.5px;white-space:pre-wrap">${esc(s.task)}</p></div>
         ${s.error ? `<div class="callout" style="margin-bottom:16px;border-color:var(--bad-line);background:var(--bad-soft);color:var(--bad)"><b>Error:</b> ${esc(s.error)}</div>` : ''}
         ${s.final_synthesis ? `<section class="card card-pad council-verdict" style="margin-bottom:18px">
           <div class="section-head" style="margin-bottom:10px"><h2>${icon('spark', 18)} Orchestrator Final Synthesis</h2>
             <button type="button" class="btn sm ghost" data-action="copy-text" data-text="${esc(s.final_synthesis)}">${icon('copy', 14)} Copy verdict</button></div>
           <div>${md(s.final_synthesis)}</div></section>` : ''}
+        ${criticMsgs.length ? `<div class="section-head" style="margin-top:18px"><h2>Agent-in-Loop Critic Verification (${criticMsgs.length})</h2></div>
+          <div class="cm-feed" style="margin-bottom:18px">${criticMsgs.map(councilMsgCard).join('')}</div>` : ''}
         ${renderPlanEditor(s, d)}
         ${execMsgs.length ? `<div class="section-head" style="margin-top:18px"><h2>Phase 3 — Harness Execution Reports (${execMsgs.length})</h2><span class="muted small">Every agent ran with full Harness skills, policy gates, memory &amp; trace waterfall.</span></div>
           <div class="cm-feed" style="margin-bottom:18px">${execMsgs.map(councilMsgCard).join('')}</div>` : ''}
@@ -3212,6 +3274,13 @@ Authorization: Bearer &lt;token&gt;
             <div class="fl" style="flex:1;min-width:240px"><span>Participating specialists</span>
               <div class="row" style="gap:8px;padding-top:4px">${specialists.map((m) => `<label class="check"><input type="checkbox" name="members" value="${esc(m.slug)}" checked> ${esc(m.name)}</label>`).join('')}</div>
             </div>
+          </div>
+          <div class="hh-controls" style="margin-top:-4px">
+            <label class="check"><input type="checkbox" name="enable_swarm"> <b>Swarm Fan-Out</b></label>
+            <select name="swarm_workers" style="width:auto;min-width:96px;padding:5px 8px" aria-label="Swarm workers"><option value="2">2× workers</option><option value="3">3× workers</option><option value="4">4× workers</option></select>
+            <label class="check" style="margin-left:8px"><input type="checkbox" name="allow_subagents" checked> <b>Allow Subagents</b></label>
+            <label class="check" style="margin-left:8px"><input type="checkbox" name="enable_loop"> <b>Agent-in-Loop Critic</b></label>
+            <select name="max_loop_rounds" style="width:auto;min-width:96px;padding:5px 8px" aria-label="Loop rounds"><option value="2">2 rounds</option><option value="3">3 rounds</option></select>
           </div>
           <div class="hh-prompt-bar">
             ${icon('spark', 18)}
@@ -4560,6 +4629,11 @@ Authorization: Bearer &lt;token&gt;
         mode: f.mode.value,
         routing_mode: f.routing_mode.value,
         member_slugs: members,
+        enable_swarm: Boolean(f.enable_swarm && f.enable_swarm.checked),
+        swarm_workers: Number(f.swarm_workers ? f.swarm_workers.value : 2),
+        allow_subagents: Boolean(!f.allow_subagents || f.allow_subagents.checked),
+        enable_loop: Boolean(f.enable_loop && f.enable_loop.checked),
+        max_loop_rounds: Number(f.max_loop_rounds ? f.max_loop_rounds.value : 2),
         tz_offset: -new Date().getTimezoneOffset(),
       };
       box.hidden = false;
@@ -4671,11 +4745,130 @@ Authorization: Bearer &lt;token&gt;
       toast('Council seat updated');
       route({ soft: true });
     },
+    async 'harness-swarm'(f) {
+      const box = $('#harness-swarm-live');
+      const shards = (f.shards.value || '').split(',').map((s) => s.trim()).filter(Boolean);
+      const body = {
+        prompt: f.prompt.value.trim(),
+        worker_count: Number(f.worker_count.value || 3),
+        shards,
+        allow_subagents: Boolean(!f.allow_subagents || f.allow_subagents.checked),
+        tz_offset: -new Date().getTimezoneOffset(),
+      };
+      box.hidden = false;
+      box.innerHTML = `<div class="live-trace-head"><span class="spinner"></span><b id="sw-title">Spawning parallel swarm workers…</b><span class="spacer"></span><span class="muted small mono" id="sw-id"></span></div>
+        <div class="cm-feed" id="sw-feed" style="margin-top:10px"></div>`;
+      const resp = await fetch('/api/v1/harness/swarm/stream', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const reader = resp.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      let finalRun = null;
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const parts = buf.split('\n\n');
+        buf = parts.pop() || '';
+        for (const chunk of parts) {
+          const line = chunk.trim();
+          if (!line.startsWith('data:')) continue;
+          const ev = JSON.parse(line.slice(5).trim());
+          if (ev.type === 'swarm_start') {
+            const t = $('#sw-title'); if (t) t.textContent = `Swarm active — ${(ev.workers || []).length} parallel workers running…`;
+            const idEl = $('#sw-id'); if (idEl) idEl.textContent = ev.run_id;
+          } else if (ev.type === 'worker_done') {
+            const fd = $('#sw-feed');
+            if (fd) fd.insertAdjacentHTML('beforeend', councilMsgCard({
+              phase: 'execution', speaker_name: ev.label, speaker_role: 'member',
+              content: ev.reply, run_id: ev.sub_run_id, latency_ms: ev.latency_ms,
+              metadata: { grounding_score: ev.grounding_score, swarm: true },
+            }));
+          } else if (ev.type === 'synthesis') {
+            const t = $('#sw-title'); if (t) t.textContent = 'Swarm synthesis complete';
+          } else if (ev.type === 'final') {
+            finalRun = ev.run;
+          } else if (ev.type === 'error') {
+            throw new Error(ev.error);
+          }
+        }
+      }
+      if (finalRun) {
+        toast(`Swarm ${finalRun.id} completed (${finalRun.grounding_score}% grounded)`);
+        location.hash = `#/harness/${encodeURIComponent(finalRun.id)}`;
+      }
+    },
+    async 'harness-loop'(f) {
+      const box = $('#harness-loop-live');
+      const body = {
+        prompt: f.prompt.value.trim(),
+        actor_slug: f.actor_slug.value,
+        critic_slug: f.critic_slug.value,
+        max_iterations: Number(f.max_iterations.value || 3),
+        min_score: Number(f.min_score.value || 85),
+        allow_subagents: Boolean(!f.allow_subagents || f.allow_subagents.checked),
+        tz_offset: -new Date().getTimezoneOffset(),
+      };
+      box.hidden = false;
+      box.innerHTML = `<div class="live-trace-head"><span class="spinner"></span><b id="lp-title">Starting Agent-in-Loop (Actor ↔ Critic)…</b><span class="spacer"></span><span class="muted small mono" id="lp-id"></span></div>
+        <div class="cm-feed" id="lp-feed" style="margin-top:10px"></div>`;
+      const resp = await fetch('/api/v1/harness/loop/stream', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const reader = resp.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      let finalRun = null;
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const parts = buf.split('\n\n');
+        buf = parts.pop() || '';
+        for (const chunk of parts) {
+          const line = chunk.trim();
+          if (!line.startsWith('data:')) continue;
+          const ev = JSON.parse(line.slice(5).trim());
+          if (ev.type === 'loop_start') {
+            const idEl = $('#lp-id'); if (idEl) idEl.textContent = ev.run_id;
+          } else if (ev.type === 'iteration_actor') {
+            const t = $('#lp-title'); if (t) t.textContent = `Iteration ${ev.iteration}: Actor finished — Critic evaluating…`;
+            const fd = $('#lp-feed');
+            if (fd) fd.insertAdjacentHTML('beforeend', councilMsgCard({
+              phase: 'execution', speaker_name: `Iteration ${ev.iteration} · Actor (${ev.agent_slug})`, speaker_role: 'member',
+              content: ev.reply, run_id: ev.sub_run_id, metadata: { grounding_score: ev.grounding_score },
+            }));
+          } else if (ev.type === 'iteration_critic') {
+            const t = $('#lp-title'); if (t) t.textContent = ev.passed ? `Iteration ${ev.iteration} PASSED (${ev.score}/100)` : `Iteration ${ev.iteration} scored ${ev.score}/100 — refining…`;
+            const fd = $('#lp-feed');
+            const gaps = (ev.gaps || []).map((g) => `- ${g}`).join('\n');
+            if (fd) fd.insertAdjacentHTML('beforeend', councilMsgCard({
+              phase: 'critic', speaker_name: `Iteration ${ev.iteration} · Critic Verifier`, speaker_role: 'member',
+              model_used: ev.model, latency_ms: ev.latency_ms,
+              content: `${ev.summary}${gaps ? `\n\n**Gaps:**\n${gaps}` : ''}`,
+              metadata: { score: ev.score, verdict: ev.verdict, passed: ev.passed },
+            }));
+          } else if (ev.type === 'final') {
+            finalRun = ev.run;
+          } else if (ev.type === 'error') {
+            throw new Error(ev.error);
+          }
+        }
+      }
+      if (finalRun) {
+        toast(`Agent-in-Loop ${finalRun.id} completed`);
+        location.hash = `#/harness/${encodeURIComponent(finalRun.id)}`;
+      }
+    },
     async 'harness-launch'(f) {
       const box = $('#harness-live');
       const body = {
         agent_slug: f.agent_slug.value, skill_slug: f.skill_slug.value, prompt: f.prompt.value.trim(),
         pause_on_proposal: Boolean(f.pause_on_proposal && f.pause_on_proposal.checked),
+        allow_subagents: Boolean(!f.allow_subagents || f.allow_subagents.checked),
         tz_offset: -new Date().getTimezoneOffset(),
       };
       if (!box) {

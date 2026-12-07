@@ -1565,6 +1565,8 @@ def harness_run_stream(body: dict = Body(...), user=User):
     skill_slug = store.text(body.get("skill_slug"), 60)
     tz_offset = int(body.get("tz_offset") or 0)
     pause_on_proposal = bool(body.get("pause_on_proposal", False))
+    allow_subagents = bool(body.get("allow_subagents", True))
+    max_depth = max(1, min(3, int(body.get("max_depth") or 2)))
 
     def gen():
         try:
@@ -1572,7 +1574,59 @@ def harness_run_stream(body: dict = Body(...), user=User):
                 for ev in harness.execute_run_stream(
                     conn, prompt=prompt, actor=user["username"], agent_slug=agent_slug,
                     skill_slug=skill_slug, trigger_source="harness-live", tz_minutes=tz_offset,
-                    pause_on_proposal=pause_on_proposal,
+                    pause_on_proposal=pause_on_proposal, allow_subagents=allow_subagents, max_depth=max_depth,
+                ):
+                    yield f"data: {json.dumps(ev, default=str)}\n\n"
+        except Exception as exc:
+            yield f"data: {json.dumps({'type': 'error', 'error': str(exc)[:400]})}\n\n"
+
+    return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+
+
+@app.post("/api/v1/harness/swarm/stream")
+def harness_swarm_stream(body: dict = Body(...), user=User):
+    prompt = store.text(body.get("prompt"), 3000)
+    if not prompt:
+        raise HTTPException(422, "Prompt is required")
+    worker_count = max(2, min(5, int(body.get("worker_count") or 3)))
+    shards = body.get("shards") if isinstance(body.get("shards"), list) else None
+    worker_agents = body.get("worker_agents") if isinstance(body.get("worker_agents"), list) else None
+    allow_subagents = bool(body.get("allow_subagents", True))
+    tz_offset = int(body.get("tz_offset") or 0)
+
+    def gen():
+        try:
+            with db() as conn:
+                for ev in harness.execute_swarm_stream(
+                    conn, prompt=prompt, actor=user["username"], worker_count=worker_count,
+                    shards=shards, worker_agents=worker_agents, allow_subagents=allow_subagents, tz_minutes=tz_offset,
+                ):
+                    yield f"data: {json.dumps(ev, default=str)}\n\n"
+        except Exception as exc:
+            yield f"data: {json.dumps({'type': 'error', 'error': str(exc)[:400]})}\n\n"
+
+    return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+
+
+@app.post("/api/v1/harness/loop/stream")
+def harness_loop_stream(body: dict = Body(...), user=User):
+    prompt = store.text(body.get("prompt"), 3000)
+    if not prompt:
+        raise HTTPException(422, "Prompt is required")
+    actor_slug = store.text(body.get("actor_slug"), 60) or "investigator"
+    critic_slug = store.text(body.get("critic_slug"), 60) or "triage"
+    max_iterations = max(1, min(5, int(body.get("max_iterations") or 3)))
+    min_score = max(50, min(100, int(body.get("min_score") or 85)))
+    allow_subagents = bool(body.get("allow_subagents", True))
+    tz_offset = int(body.get("tz_offset") or 0)
+
+    def gen():
+        try:
+            with db() as conn:
+                for ev in harness.execute_loop_stream(
+                    conn, prompt=prompt, actor=user["username"], actor_slug=actor_slug,
+                    critic_slug=critic_slug, max_iterations=max_iterations, min_score=min_score,
+                    allow_subagents=allow_subagents, tz_minutes=tz_offset,
                 ):
                     yield f"data: {json.dumps(ev, default=str)}\n\n"
         except Exception as exc:
@@ -1707,6 +1761,11 @@ def council_session_stream(body: dict = Body(...), user=User):
     mode = str(body.get("mode") or "auto")
     routing_mode = str(body.get("routing_mode") or "council_decides")
     member_slugs = body.get("member_slugs") if isinstance(body.get("member_slugs"), list) else None
+    enable_swarm = bool(body.get("enable_swarm", False))
+    swarm_workers = max(2, min(4, int(body.get("swarm_workers") or 2)))
+    allow_subagents = bool(body.get("allow_subagents", True))
+    enable_loop = bool(body.get("enable_loop", False))
+    max_loop_rounds = max(1, min(3, int(body.get("max_loop_rounds") or 2)))
     tz_offset = int(body.get("tz_offset") or 0)
 
     def gen():
@@ -1719,6 +1778,11 @@ def council_session_stream(body: dict = Body(...), user=User):
                     mode=mode,
                     routing_mode=routing_mode,
                     member_slugs=member_slugs,
+                    enable_swarm=enable_swarm,
+                    swarm_workers=swarm_workers,
+                    allow_subagents=allow_subagents,
+                    enable_loop=enable_loop,
+                    max_loop_rounds=max_loop_rounds,
                     tz_minutes=tz_offset,
                 ):
                     yield f"data: {json.dumps(ev, default=str)}\n\n"
