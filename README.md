@@ -1,17 +1,32 @@
+![CERBERUS — AI SOC Agent Harness & Multi-Agent Council](docs/images/cerberus-banner.jpg)
+
 # CERBERUS
 
-**AI-assisted security operations console.** CERBERUS pulls telemetry from the security tools
-you already run, correlates it into incidents, and puts an AI SOC analyst on top: it triages,
-prioritises, forecasts attacks, and proposes responses — while a human approves anything that
-touches a machine. Everything the AI does is bounded and audited.
+**Autonomous AI SOC Agent Harness, Multi-Agent Council & Security Operations Console.**
+CERBERUS pulls telemetry from the security tools you already run (**Wazuh**, **Grafana / Prometheus / Loki**, **open-appsec WAF**, **Snort IDS**), correlates it into incidents, and puts a full **AI SOC Agent Harness** and **Multi-Agent AI Council** on top: agents debate, divide work across diversified LLM providers/models with automatic fallbacks, run parallel **Swarms**, spawn **Subagents**, self-verify via **Agent-in-the-Loop Critics**, and propose responses — while a human approves anything that touches a machine. Everything the AI does is bounded, fenced, grounded, and audited.
 
-Single Python process, no Node, Docker or database server required. The web UI is vanilla
-JavaScript served by the same process.
+Single Python process, no Node, Docker or database server required. The web UI is vanilla JavaScript served by the same process.
+
+---
+
+## Documentation Wiki
+
+Full guides, architecture diagrams, and API references live in **[`docs/wiki/`](docs/wiki/Home.md)**:
+
+- [**Wiki Home**](docs/wiki/Home.md) — Platform overview, design principles, and quickstart.
+- [**AI SOC Agent Harness**](docs/wiki/AI-Harness.md) — Durable run ledger, SOC Skills (`SKILL.md`), policy guardrails, prompt-injection canary, Dry-Run shadow mode, MCP servers, Replay Evals, and A/B Model Arena.
+- [**AI SOC Council**](docs/wiki/AI-Council.md) — 6-seat multi-agent deliberation chamber (including Devil's Advocate FP Skeptic), Orchestrator allocation, multi-model/cross-provider routing with fallbacks, live Human Interjection, and Weighted Consensus Voting.
+- [**Swarm, Subagents & Agent-in-Loop**](docs/wiki/Swarm-Subagents-and-Loops.md) — Parallel fan-out Swarms, hierarchical Subagent delegation trees, and iterative Actor ↔ Critic verification loops.
+- [**SOC Operations & Integrations**](docs/wiki/SOC-Operations-and-Integrations.md) — Promote to Incident, Evidence Pack export, automatic IOC & MITRE ATT&CK maps, 1-click SOC Memory, Grafana/Wazuh/Snort/WAF, KEV/EPSS Patch Plan, and SSH approvals.
+- [**API & SSE Reference**](docs/wiki/API-Reference.md) — Complete REST and Server-Sent Events (SSE) endpoint documentation.
 
 ---
 
 ## Table of contents
 
+- [AI SOC Agent Harness](#ai-soc-agent-harness)
+- [AI SOC Council](#ai-soc-council)
+- [Visual Showcase](#visual-showcase)
 - [What it does](#what-it-does)
 - [Feature tour](#feature-tour)
 - [Tech stack](#tech-stack)
@@ -23,6 +38,45 @@ JavaScript served by the same process.
 - [Security model](#security-model)
 - [Data and storage](#data-and-storage)
 - [Roadmap](#roadmap)
+
+---
+
+## AI SOC Agent Harness
+
+![CERBERUS AI SOC Agent Harness Architecture](docs/images/architecture-harness.jpg)
+
+CERBERUS includes a dedicated **AI SOC Agent Harness** (`#/harness`) built for high-trust security operations:
+- **Durable Run Ledger & Waterfall Trace (`RUN-xxx`)**: Live SSE streaming with mid-flight analyst steering, resumable checkpoints (`waiting_approval`), and full input/output waterfall inspection.
+- **SOC Skill Playbooks (`SKILL.md`)**: 7 built-in playbooks (`incident-triage`, `ssh-brute-force`, `waf-web-attack`, `host-rca`, `malware-fim-hunt`, `patch-prioritization`, `containment-planner`) with auto-matching and portable `SKILL.md` import/export.
+- **Swarm, Subagents & Agent-in-Loop (`#/harness?tab=swarm`)**:
+  - **Parallel Agent Swarm**: Fan out 2–5 parallel workers across SOC lenses or custom shards with multi-model rotation and shared board synthesis.
+  - **First-Class Subagents**: Any agent can dynamically spawn scoped child subagents (`delegate_to_agent`, configurable `max_depth`).
+  - **Agent-in-the-Loop (Actor ↔ Critic)**: Independent cross-model Critic scores findings (`0–100`) and triggers iterative refinement rounds until `PASS`.
+- **5-Layer Guardrail Middleware**: Pre-Tool Policy Gate, Untrusted Data Fence, Prompt-Injection Canary, **Dry-Run / Shadow Mode**, and Post-Run Citation Grounding Verifier.
+- **A/B Model Arena (`#/harness?tab=arena`)**: Benchmark 2–3 models concurrently (same provider or cross-provider) on the exact same SOC prompt side by side.
+- **Persistent SOC Memory, MCP Servers & Replay Evals**: Institutional memory (`harness_memory`), JSON-RPC 2.0 MCP tool discovery, 30s tool cache + circuit breakers, and offline deterministic evals.
+
+---
+
+## AI SOC Council
+
+![CERBERUS AI SOC Council Workflow](docs/images/architecture-council.jpg)
+
+The **AI SOC Council** (`#/council`) brings multi-agent debate and consensus to complex investigations:
+- **6 Specialist Seats**: **Council Orchestrator**, **L1 Triage Lead**, **L2 Forensic Hunter**, **Threat Intel & Exposure**, **Response & Containment**, and **Devil's Advocate (FP Skeptic)**.
+- **True Multi-Model Diversity + Ordered Fallbacks**: Automatically assigns **different providers and different models on the same provider** across seats (e.g., NVIDIA NIM, Groq, OpenRouter, Google Gemini) — never repeating the same model for every agent — with ordered automatic failover and user-pinnable seat settings.
+- **Human-in-the-Council**: Review and edit the Orchestrator's assignment plan before execution (`plan_only`), or **interject live mid-debate** to steer the Council in real time.
+- **Full Harness Power + Weighted Consensus**: Every subtask executes through the AI Harness (with optional **Swarm Fan-Out**, **Subagents**, **Agent-in-Loop Critic**, and **Dry-Run**), followed by **Weighted Consensus Voting** (`TRUE_POSITIVE` / `FALSE_POSITIVE` / `NEEDS_ESCALATION` / `BENIGN_ACTIVITY`), **Automatic IOC & MITRE ATT&CK Extraction**, 1-click **Promote to Incident**, **Evidence Pack (`.md`) Export**, and **Save to SOC Memory**.
+
+![AI Council Multi-Agent Deliberation](docs/images/council-deliberation.jpg)
+
+---
+
+## Visual Showcase
+
+| Live Grafana Telemetry (`Node Exporter Full`) | Vulnerability Patch Plan & Remediation |
+| :---: | :---: |
+| ![Grafana Telemetry](docs/images/grafana-telemetry.png) | ![Patch Plan UI](docs/images/patch-plan-ui.jpg) |
 
 ---
 
@@ -180,6 +234,8 @@ JavaScript served by the same process.
 | `store.py` | Event ingest, correlation, incident/queue queries, triage stats |
 | `auth.py` / `accounts.py` | Sessions, users, roles, invitations, email verification |
 | `ai.py` | AI provider calls, tool loop, briefings, triage & closure prompts, usage accounting |
+| `harness.py` | AI SOC Agent Harness: durable runs/steps, skills, guardrails, Swarm, Subagents, Agent-in-Loop, MCP, evals, Arena, IOCs |
+| `council.py` | AI SOC Council: 6-seat deliberation, Orchestrator allocation, multi-model routing & fallbacks, interjections, consensus voting |
 | `tools.py` | The read-only tools the AI analyst may call |
 | `wazuh.py` | Wazuh dashboard/indexer client, alert pull, SCA, agents, vulnerabilities |
 | `grafana.py` | Prometheus + Loki via the Grafana datasource proxy, server health, SSH-login parsing |
