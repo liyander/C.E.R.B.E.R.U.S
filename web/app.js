@@ -2736,6 +2736,60 @@ Authorization: Bearer &lt;token&gt;
     dlg.showModal();
   }
 
+  function entityMapCard(ents) {
+    if (!ents) return '';
+    const groups = [
+      ['IP Addresses', ents.ips || [], (v) => `<a class="ioc-chip ioc-ip" href="#/ip?q=${encodeURIComponent(v)}">${icon('globe', 12)} ${esc(v)}</a>`],
+      ['MITRE ATT&CK', ents.mitre || [], (v) => `<span class="ioc-chip ioc-mitre">${icon('shield', 12)} ${esc(v)}</span>`],
+      ['CVEs', ents.cves || [], (v) => `<span class="ioc-chip ioc-cve">${icon('alert', 12)} ${esc(v)}</span>`],
+      ['Referenced IDs', [...(ents.incidents || []), ...(ents.events || []), ...(ents.runs || [])], (v) =>
+        v.startsWith('RUN-') ? `<a class="ioc-chip" href="#/harness/${encodeURIComponent(v)}">${esc(v)}</a>` : `<span class="ioc-chip">${esc(v)}</span>`],
+    ].filter(([, arr]) => arr.length);
+    if (!groups.length) return '';
+    return `<section class="card card-pad" style="margin-bottom:16px">
+      <div class="section-head" style="margin-bottom:10px"><h2>${icon('radar', 16)} Extracted IOCs &amp; Attack Entities</h2><span class="muted small">Auto-extracted from telemetry and agent findings</span></div>
+      <div class="ioc-groups">${groups.map(([lbl, arr, fn]) => `<div class="ioc-group"><span class="ioc-lbl">${lbl}</span><div class="ioc-list">${arr.map(fn).join('')}</div></div>`).join('')}</div>
+    </section>`;
+  }
+
+  function consensusCard(cons) {
+    if (!cons || !cons.votes || !cons.votes.length) return '';
+    const tone = cons.verdict === 'TRUE_POSITIVE' ? 'critical' : cons.verdict === 'FALSE_POSITIVE' || cons.verdict === 'BENIGN_ACTIVITY' ? 'ok' : 'high';
+    return `<section class="card card-pad" style="margin-bottom:16px">
+      <div class="section-head" style="margin-bottom:10px">
+        <h2>${icon('check', 17)} Council Weighted Consensus</h2>
+        <div class="row">
+          <span class="badge ${tone}">${esc(cons.verdict.replace(/_/g, ' '))}</span>
+          <span class="badge info">${cons.agreement_pct}% weighted agreement</span>
+          <span class="badge">Avg confidence ${cons.avg_confidence}%</span>
+          ${cons.split_vote ? '<span class="badge critical">Split vote — human review recommended</span>' : ''}
+        </div>
+      </div>
+      <div class="cons-bar"><i style="width:${cons.agreement_pct}%" class="t-${tone}"></i></div>
+      <div class="cons-votes">${cons.votes.map((v) => `<div class="cons-vote">
+        <div class="row" style="justify-content:space-between;margin-bottom:4px">
+          <b>${esc(v.member_name)}</b>
+          <div class="row" style="gap:6px"><span class="badge mono">${esc(v.model_used || '—')}</span><span class="badge ${v.verdict === 'TRUE_POSITIVE' ? 'critical' : v.verdict === 'FALSE_POSITIVE' || v.verdict === 'BENIGN_ACTIVITY' ? 'ok' : 'high'}">${esc(v.verdict.replace(/_/g, ' '))} · ${v.confidence}%</span></div>
+        </div>
+        <div class="muted small">${esc(v.rationale)}</div>
+      </div>`).join('')}</div>
+    </section>`;
+  }
+
+  function openQuickMemoryModal(prefill = '') {
+    openModal('Save to Persistent SOC Memory', `<form data-form="harness-memory-quick">
+      <p class="muted small" style="margin:0 0 12px">Saved facts are automatically injected into all future Harness runs and Council deliberations.</p>
+      <div class="grid-2">
+        <div class="field"><label>Scope</label><select name="scope"><option value="global">Global (every run)</option><option value="asset">Asset / Host</option><option value="ip">IP Address</option><option value="rule">Rule ID</option></select></div>
+        <div class="field"><label>Category</label><select name="category"><option value="false_positive">Confirmed false positive</option><option value="environment">Environment quirk</option><option value="ownership">Asset ownership</option><option value="playbook_note">Playbook note</option></select></div>
+      </div>
+      <div class="field"><label>Match key (optional, for asset/ip/rule)</label><input type="text" name="key" placeholder="e.g. 172.16.3.1 or sietlms"></div>
+      <div class="field"><label>Verified institutional fact</label><textarea name="content" rows="3" required>${esc(prefill)}</textarea></div>
+      <div class="form-error"></div>
+      <div class="row" style="justify-content:flex-end;margin-top:12px"><button type="button" class="btn ghost" data-action="modal-close">Cancel</button><button class="btn primary">${icon('database', 14)} Save to SOC Memory</button></div>
+    </form>`);
+  }
+
   views.harness = async ({ id, params }) => {
     if (id && id.startsWith('RUN-')) {
       const r = await api(`/harness/runs/${encodeURIComponent(id)}`);
@@ -2760,7 +2814,10 @@ Authorization: Bearer &lt;token&gt;
           </div>
         </details>`;
       }).join('');
-      const acts = `<button class="btn" data-action="harness-capture" data-run="${esc(r.id)}">${icon('star', 15)} Save as Eval Scenario</button>`
+      const acts = `<button class="btn" data-action="harness-promote" data-run="${esc(r.id)}">${icon('alert', 15)} Promote to Incident</button>`
+        + `<button class="btn" data-action="harness-export" data-run="${esc(r.id)}">${icon('download', 15)} Evidence Pack</button>`
+        + `<button class="btn" data-action="save-soc-memory" data-text="${esc((r.reply || r.prompt || '').slice(0, 320))}">${icon('database', 15)} Save to Memory</button>`
+        + `<button class="btn" data-action="harness-capture" data-run="${esc(r.id)}">${icon('star', 15)} Save as Eval</button>`
         + (r.status === 'running' ? `<button class="btn danger" data-action="harness-cancel" data-run="${esc(r.id)}">Cancel run</button>` : '');
       return page(`Run ${esc(r.id)}`, `${esc(r.agent_slug)} · ${esc(r.model || '—')} · triggered by ${esc(r.actor || r.trigger_source)}`, acts,
         `<div class="stats app-stats" style="--n:4">
@@ -2776,6 +2833,7 @@ Authorization: Bearer &lt;token&gt;
         ${r.reply ? `<div class="card card-pad" style="margin-bottom:16px">
           <div class="section-head" style="margin-bottom:10px"><h2>Agent findings &amp; verdict</h2><button type="button" class="btn sm ghost" data-action="copy-text" data-text="${esc(r.reply)}">${icon('copy', 14)} Copy report</button></div>
           <div>${md(r.reply)}</div></div>` : ''}
+        ${entityMapCard(r.entities)}
         ${r.error ? `<div class="callout" style="margin-bottom:16px;border-color:var(--bad-line);background:var(--bad-soft);color:var(--bad)"><b>Error:</b> ${esc(r.error)}</div>` : ''}
         ${r.children && r.children.length ? `<div class="card card-pad" style="margin-bottom:16px"><h2>Delegated sub-agent runs</h2><div class="row" style="margin-top:10px">${r.children.map((c) => `<a class="btn sm" href="#/harness/${esc(c.id)}">${esc(c.id)} · ${esc(c.agent_slug)} (${esc(c.status)})</a>`).join('')}</div></div>` : ''}
         ${r.status === 'waiting_approval' || r.status === 'completed' ? `<div class="card card-pad" style="margin-bottom:16px">
@@ -2791,12 +2849,13 @@ Authorization: Bearer &lt;token&gt;
 
     const d = await api('/harness');
     harnessCache = d;
-    const tab = ['runs', 'swarm', 'pipelines', 'skills', 'memory', 'triggers', 'agents', 'evals', 'mcp'].includes(params.get('tab')) ? params.get('tab') : 'runs';
+    const tab = ['runs', 'swarm', 'arena', 'pipelines', 'skills', 'memory', 'triggers', 'agents', 'evals', 'mcp'].includes(params.get('tab')) ? params.get('tab') : 'runs';
     const st = d.stats;
     const admin = isAdmin();
     const tabs = `<nav class="harness-tabs" aria-label="Harness sections">${[
       ['runs', 'play', 'Runs & Live Trace', st.total_runs],
-      ['swarm', 'users', 'Swarm & Loops', 'NEW'],
+      ['swarm', 'users', 'Swarm & Loops', 'LIVE'],
+      ['arena', 'gauge', 'Model Arena', (d.providers || []).length],
       ['pipelines', 'activity', 'DAG Pipelines', st.pipelines || 0],
       ['skills', 'spark', 'SOC Skills', `${st.active_skills}/${st.total_skills}`],
       ['memory', 'database', 'SOC Memory', st.memories || 0],
@@ -2843,7 +2902,8 @@ Authorization: Bearer &lt;token&gt;
             <label class="fl" style="min-width:210px"><span>Agent profile</span><select name="agent_slug">${d.agents.map((a) => `<option value="${esc(a.slug)}">${esc(a.name)} (${esc(a.risk_policy)})</option>`).join('')}</select></label>
             <label class="fl" style="min-width:220px"><span>SOC skill</span><select name="skill_slug"><option value="">Auto-match from prompt</option>${d.skills.filter((s) => s.enabled).map((s) => `<option value="${esc(s.slug)}">${esc(s.name)}</option>`).join('')}</select></label>
             <label class="check" style="padding-bottom:6px"><input type="checkbox" name="allow_subagents" checked> Allow subagents</label>
-            <label class="check" style="margin-left:auto;padding-bottom:6px"><input type="checkbox" name="pause_on_proposal"> Pause at checkpoint on proposal</label>
+            <label class="check" style="padding-bottom:6px" title="Simulate all write/propose tools without touching production"><input type="checkbox" name="dry_run"> Dry-Run / Shadow</label>
+            <label class="check" style="margin-left:auto;padding-bottom:6px"><input type="checkbox" name="pause_on_proposal"> Pause at checkpoint</label>
           </div>
           <div class="hh-prompt-bar">
             ${icon('spark', 18)}
@@ -2947,6 +3007,36 @@ Authorization: Bearer &lt;token&gt;
           <div id="harness-loop-live" hidden style="margin-top:14px"></div>
         </section>
       </div>`;
+    } else if (tab === 'arena') {
+      const provs = d.providers || [];
+      const slotRow = (idx, label) => {
+        const defP = provs[idx % Math.max(1, provs.length)] || {};
+        return `<div class="arena-slot">
+          <span class="ioc-lbl">${label}</span>
+          <select name="prov_${idx}">${provs.map((p) => `<option value="${p.id}" ${p.id === defP.id ? 'selected' : ''}>#${p.id} ${esc(p.name)} (${esc(p.model)})</option>`).join('')}</select>
+          <input type="text" name="model_${idx}" value="${esc(defP.model || '')}" placeholder="Model override (same or different)">
+        </div>`;
+      };
+      body = `<section class="card harness-hero">
+        <div class="hh-head">
+          <div class="hh-title"><div class="hh-ico">${icon('gauge', 20)}</div>
+            <div><h2>A/B Model Arena — Side-by-Side SOC Benchmark</h2><p>Run the exact same SOC investigation against 2–3 models concurrently (same provider or cross-provider) and compare grounding, latency, tools, and findings.</p></div></div>
+        </div>
+        <form data-form="harness-arena">
+          <div class="arena-slots">${slotRow(0, 'Contender A')}${slotRow(1, 'Contender B')}${provs.length >= 3 ? slotRow(2, 'Contender C') : ''}</div>
+          <div class="hh-controls" style="margin-top:10px">
+            <label class="fl" style="min-width:190px"><span>Agent profile</span><select name="agent_slug">${d.agents.map((a) => `<option value="${esc(a.slug)}" ${a.slug === 'investigator' ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></label>
+            <label class="check" style="padding-bottom:6px"><input type="checkbox" name="dry_run" checked> Dry-Run / Shadow Mode (safe benchmarking)</label>
+          </div>
+          <div class="hh-prompt-bar">
+            ${icon('spark', 18)}
+            <input type="text" name="prompt" required placeholder="e.g. Hunt for SSH brute-force attempts and open-appsec WAF attacks in the last 24 hours">
+            <button class="btn primary">${icon('play', 15)} Run A/B benchmark</button>
+          </div>
+          <div class="form-error" style="margin-top:8px"></div>
+        </form>
+        <div id="arena-results" hidden style="margin-top:18px"></div>
+      </section>`;
     } else if (tab === 'pipelines') {
       const cards = (d.pipelines || []).map((p) => `<article class="card harness-card">
         <header><div class="hc-head-main"><div class="hc-ico">${icon('activity', 17)}</div><div><h3>${esc(p.name)}</h3><small class="muted">${esc(p.description)}</small></div></div><span class="badge ok">${p.stages.length} stages</span></header>
@@ -3068,7 +3158,8 @@ Authorization: Bearer &lt;token&gt;
     awaiting_approval: 'high', failed: 'critical', cancelled: 'medium',
   };
   const COUNCIL_PHASE_LABEL = {
-    discussion: 'Deliberation', decision: 'Orchestrator Decision', execution: 'Harness Execution', synthesis: 'Final Synthesis', critic: 'Agent-in-Loop Critic',
+    discussion: 'Deliberation', decision: 'Orchestrator Decision', execution: 'Harness Execution',
+    synthesis: 'Final Synthesis', critic: 'Agent-in-Loop Critic', human: 'Analyst Interjection', vote: 'Consensus Vote',
   };
 
   function councilMsgCard(m) {
@@ -3195,13 +3286,20 @@ Authorization: Bearer &lt;token&gt;
       const execMsgs = (s.messages || []).filter((m) => m.phase === 'execution');
       const criticMsgs = (s.messages || []).filter((m) => m.phase === 'critic');
       const opts = s.final_plan?._options || {};
+      const cons = s.final_plan?._consensus || null;
       const optPills = [
         opts.enable_swarm ? `<span class="badge info">Swarm ×${opts.swarm_workers || 2}</span>` : '',
-        opts.allow_subagents !== false ? '<span class="badge ok">Subagents enabled</span>' : '',
-        opts.enable_loop ? `<span class="badge high">Agent-in-Loop (${opts.max_loop_rounds || 2} rounds)</span>` : '',
+        opts.allow_subagents !== false ? '<span class="badge ok">Subagents</span>' : '',
+        opts.enable_loop ? `<span class="badge high">Agent-in-Loop (${opts.max_loop_rounds || 2}r)</span>` : '',
+        opts.enable_voting !== false ? '<span class="badge">Weighted Voting</span>' : '',
+        opts.dry_run ? '<span class="badge medium">Dry-Run / Shadow</span>' : '',
       ].filter(Boolean).join('');
+      const headActs = `<button class="btn" data-action="council-promote" data-session="${esc(s.id)}">${icon('alert', 15)} Promote to Incident</button>`
+        + `<button class="btn" data-action="council-export" data-session="${esc(s.id)}">${icon('download', 15)} Evidence Pack</button>`
+        + `<button class="btn" data-action="save-soc-memory" data-text="${esc((s.final_synthesis || s.task || '').slice(0, 320))}">${icon('database', 15)} Save to Memory</button>`
+        + `<a class="btn ghost" href="#/council">${icon('users', 15)} All sessions</a>`;
       return page(`Council ${esc(s.id)}`, `${esc(s.routing_mode === 'council_decides' ? 'Council-routed models' : 'User-pinned models')} · ${esc(s.actor || 'analyst')} · ${ago(s.created_at)}`,
-        `<a class="btn" href="#/council">${icon('users', 15)} All sessions</a>`,
+        headActs,
         `${modelDatalist}
         <div class="stats app-stats" style="--n:4">
           <div class="card stat kpi still t-${COUNCIL_STATUS_TONE[s.status] || ''}"><div class="kpi-top"><span>Status</span><div class="ico">${icon('activity', 16)}</div></div><b class="raw stat-text">${esc(s.status.replace('_', ' '))}</b><small>${s.ms ? `${(s.ms / 1000).toFixed(1)}s total` : 'In progress'}</small></div>
@@ -3211,10 +3309,12 @@ Authorization: Bearer &lt;token&gt;
         </div>
         <div class="card card-pad" style="margin-bottom:16px"><div class="section-head" style="margin-bottom:6px"><h2>Council Mission</h2><div class="row">${optPills}</div></div><p style="margin:0;font-size:14.5px;white-space:pre-wrap">${esc(s.task)}</p></div>
         ${s.error ? `<div class="callout" style="margin-bottom:16px;border-color:var(--bad-line);background:var(--bad-soft);color:var(--bad)"><b>Error:</b> ${esc(s.error)}</div>` : ''}
+        ${consensusCard(cons)}
         ${s.final_synthesis ? `<section class="card card-pad council-verdict" style="margin-bottom:18px">
           <div class="section-head" style="margin-bottom:10px"><h2>${icon('spark', 18)} Orchestrator Final Synthesis</h2>
             <button type="button" class="btn sm ghost" data-action="copy-text" data-text="${esc(s.final_synthesis)}">${icon('copy', 14)} Copy verdict</button></div>
           <div>${md(s.final_synthesis)}</div></section>` : ''}
+        ${entityMapCard(s.entities)}
         ${criticMsgs.length ? `<div class="section-head" style="margin-top:18px"><h2>Agent-in-Loop Critic Verification (${criticMsgs.length})</h2></div>
           <div class="cm-feed" style="margin-bottom:18px">${criticMsgs.map(councilMsgCard).join('')}</div>` : ''}
         ${renderPlanEditor(s, d)}
@@ -3278,9 +3378,11 @@ Authorization: Bearer &lt;token&gt;
           <div class="hh-controls" style="margin-top:-4px">
             <label class="check"><input type="checkbox" name="enable_swarm"> <b>Swarm Fan-Out</b></label>
             <select name="swarm_workers" style="width:auto;min-width:96px;padding:5px 8px" aria-label="Swarm workers"><option value="2">2× workers</option><option value="3">3× workers</option><option value="4">4× workers</option></select>
-            <label class="check" style="margin-left:8px"><input type="checkbox" name="allow_subagents" checked> <b>Allow Subagents</b></label>
-            <label class="check" style="margin-left:8px"><input type="checkbox" name="enable_loop"> <b>Agent-in-Loop Critic</b></label>
-            <select name="max_loop_rounds" style="width:auto;min-width:96px;padding:5px 8px" aria-label="Loop rounds"><option value="2">2 rounds</option><option value="3">3 rounds</option></select>
+            <label class="check" style="margin-left:8px"><input type="checkbox" name="allow_subagents" checked> <b>Subagents</b></label>
+            <label class="check" style="margin-left:8px"><input type="checkbox" name="enable_loop"> <b>Agent-in-Loop</b></label>
+            <select name="max_loop_rounds" style="width:auto;min-width:88px;padding:5px 8px" aria-label="Loop rounds"><option value="2">2 rounds</option><option value="3">3 rounds</option></select>
+            <label class="check" style="margin-left:8px"><input type="checkbox" name="enable_voting" checked> <b>Consensus Vote</b></label>
+            <label class="check" style="margin-left:8px" title="Simulate write/propose actions safely without touching production"><input type="checkbox" name="dry_run"> <b>Dry-Run</b></label>
           </div>
           <div class="hh-prompt-bar">
             ${icon('spark', 18)}
@@ -4470,6 +4572,35 @@ Authorization: Bearer &lt;token&gt;
     },
     'panel-modal'(el) { openPanelModal(el.dataset.pid, el.dataset.tab || 'view'); },
     'panel-csv'(el) { exportPanelCsv(el.dataset.pid); },
+    'save-soc-memory'(el) { openQuickMemoryModal(el.dataset.text || ''); },
+    async 'council-promote'(el) {
+      const r = await api(`/council/sessions/${encodeURIComponent(el.dataset.session)}/promote`, { method: 'POST' });
+      toast(`Incident #${r.incident_id} created from Council verdict`);
+      location.hash = `#/incidents/${r.incident_id}`;
+    },
+    async 'council-export'(el) {
+      const r = await api(`/council/sessions/${encodeURIComponent(el.dataset.session)}/export`);
+      const blob = new Blob([r.markdown], { type: 'text/markdown' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `${r.id}-evidence-pack.md`;
+      a.click();
+      toast(`Downloaded ${r.id}-evidence-pack.md`);
+    },
+    async 'harness-promote'(el) {
+      const r = await api(`/harness/runs/${encodeURIComponent(el.dataset.run)}/promote`, { method: 'POST', body: {} });
+      toast(`Incident #${r.incident_id} created from Harness run`);
+      location.hash = `#/incidents/${r.incident_id}`;
+    },
+    async 'harness-export'(el) {
+      const r = await api(`/harness/runs/${encodeURIComponent(el.dataset.run)}/export`);
+      const blob = new Blob([r.markdown], { type: 'text/markdown' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `${r.id}-evidence-pack.md`;
+      a.click();
+      toast(`Downloaded ${r.id}-evidence-pack.md`);
+    },
     'council-preset'(el) {
       const f = $('form[data-form="council-launch"]');
       if (!f) return;
@@ -4634,10 +4765,14 @@ Authorization: Bearer &lt;token&gt;
         allow_subagents: Boolean(!f.allow_subagents || f.allow_subagents.checked),
         enable_loop: Boolean(f.enable_loop && f.enable_loop.checked),
         max_loop_rounds: Number(f.max_loop_rounds ? f.max_loop_rounds.value : 2),
+        enable_voting: Boolean(!f.enable_voting || f.enable_voting.checked),
+        dry_run: Boolean(f.dry_run && f.dry_run.checked),
         tz_offset: -new Date().getTimezoneOffset(),
       };
       box.hidden = false;
-      box.innerHTML = `<div class="live-trace-head"><span class="spinner"></span><b id="cl-phase">Convening AI Council…</b><span class="spacer"></span><span class="muted small mono" id="cl-id"></span></div>
+      box.innerHTML = `<div class="live-trace-head"><span class="spinner"></span><b id="cl-phase">Convening AI Council…</b><span class="spacer"></span>
+        <form data-form="council-interject" id="cl-interject" hidden class="row" style="gap:6px"><input type="text" name="text" placeholder="Interject as analyst mid-debate…" style="width:240px;height:32px;padding:4px 10px"><button class="btn sm">Interject</button></form>
+        <span class="muted small mono" id="cl-id"></span></div>
         <div class="cm-feed" id="cl-feed" style="margin-top:12px"></div>`;
       const resp = await fetch('/api/v1/council/sessions/stream', {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
@@ -4662,6 +4797,7 @@ Authorization: Bearer &lt;token&gt;
             if (ev.type === 'session_start') {
               startedId = ev.session_id;
               const idEl = $('#cl-id'); if (idEl) idEl.textContent = ev.session_id;
+              const ij = $('#cl-interject'); if (ij) { ij.hidden = false; ij.dataset.session = ev.session_id; }
             } else if (ev.type === 'phase') {
               const pEl = $('#cl-phase'); if (pEl) pEl.textContent = ev.label || ev.phase;
             } else if (ev.type === 'message') {
@@ -4873,12 +5009,50 @@ Authorization: Bearer &lt;token&gt;
         location.hash = `#/harness/${encodeURIComponent(finalRun.id)}`;
       }
     },
+    async 'council-interject'(f) {
+      const text = f.text.value.trim();
+      if (!text || !f.dataset.session) return;
+      await api(`/council/sessions/${encodeURIComponent(f.dataset.session)}/interject`, { method: 'POST', body: { text } });
+      f.text.value = '';
+      toast('Analyst interjection queued for next council phase');
+    },
+    async 'harness-memory-quick'(f) {
+      await api('/harness/memory', { method: 'POST', body: { scope: f.scope.value, category: f.category.value, key: f.key.value.trim(), content: f.content.value.trim() } });
+      closeModal();
+      toast('Saved to persistent SOC memory');
+    },
+    async 'harness-arena'(f) {
+      const box = $('#arena-results');
+      const entries = [0, 1, 2].filter((i) => f[`prov_${i}`]).map((i) => ({
+        provider_id: Number(f[`prov_${i}`].value),
+        model: f[`model_${i}`] ? f[`model_${i}`].value.trim() : '',
+      }));
+      box.hidden = false;
+      box.innerHTML = '<div class="live-trace-head"><span class="spinner"></span><b>Running A/B Model Arena across contenders in parallel…</b></div>';
+      const res = await api('/harness/arena', {
+        method: 'POST',
+        body: { prompt: f.prompt.value.trim(), agent_slug: f.agent_slug.value, dry_run: Boolean(f.dry_run && f.dry_run.checked), entries, tz_offset: -new Date().getTimezoneOffset() },
+      });
+      box.innerHTML = `<div class="arena-grid">${(res.results || []).map((r) => `<article class="card harness-card">
+        <header><div class="hc-head-main"><div class="hc-ico">${icon('cpu', 16)}</div><div><h3>${esc(r.provider_name)}</h3><code class="small">${esc(r.model)}</code></div></div>
+          <span class="badge ${r.status === 'completed' ? 'ok' : 'critical'}">${esc(r.status)}</span></header>
+        <div class="hc-budgets">
+          <div><span>Grounding</span><b>${r.grounding_score}%</b></div>
+          <div><span>Latency</span><b>${(r.ms / 1000).toFixed(1)}s</b></div>
+          <div><span>Tools / Blocks</span><b>${r.tool_calls} / ${r.policy_blocks}</b></div>
+        </div>
+        <div class="cm-body" style="max-height:360px;overflow:auto">${md(r.reply || '')}</div>
+        <footer><span class="muted small">${(r.total_tokens || 0).toLocaleString()} tokens</span><span class="spacer"></span>
+          ${r.run_id ? `<a class="btn sm ghost mono" href="#/harness/${esc(r.run_id)}">${esc(r.run_id)} →</a>` : ''}</footer>
+      </article>`).join('')}</div>`;
+    },
     async 'harness-launch'(f) {
       const box = $('#harness-live');
       const body = {
         agent_slug: f.agent_slug.value, skill_slug: f.skill_slug.value, prompt: f.prompt.value.trim(),
         pause_on_proposal: Boolean(f.pause_on_proposal && f.pause_on_proposal.checked),
         allow_subagents: Boolean(!f.allow_subagents || f.allow_subagents.checked),
+        dry_run: Boolean(f.dry_run && f.dry_run.checked),
         tz_offset: -new Date().getTimezoneOffset(),
       };
       if (!box) {

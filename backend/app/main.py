@@ -1576,6 +1576,7 @@ def harness_run_stream(body: dict = Body(...), user=User):
     pause_on_proposal = bool(body.get("pause_on_proposal", False))
     allow_subagents = bool(body.get("allow_subagents", True))
     max_depth = max(1, min(3, int(body.get("max_depth") or 2)))
+    dry_run = bool(body.get("dry_run", False))
 
     def gen():
         try:
@@ -1584,6 +1585,7 @@ def harness_run_stream(body: dict = Body(...), user=User):
                     conn, prompt=prompt, actor=user["username"], agent_slug=agent_slug,
                     skill_slug=skill_slug, trigger_source="harness-live", tz_minutes=tz_offset,
                     pause_on_proposal=pause_on_proposal, allow_subagents=allow_subagents, max_depth=max_depth,
+                    dry_run=dry_run,
                 ):
                     yield f"data: {json.dumps(ev, default=str)}\n\n"
         except Exception as exc:
@@ -1659,6 +1661,50 @@ def harness_run_resume(run_id: str, body: dict = Body(default={}), user=User):
 def harness_run_guide(run_id: str, body: dict = Body(...), user=User):
     harness.inject_guidance(run_id, str(body.get("guidance") or ""))
     return {"ok": True}
+
+
+@app.post("/api/v1/harness/runs/{run_id}/promote")
+def harness_run_promote(run_id: str, body: dict = Body(default={}), user=User):
+    with db() as conn:
+        r = harness.get_run(conn, run_id)
+        if not r:
+            raise HTTPException(404, "Run not found")
+        return harness.promote_to_incident(
+            conn,
+            title=str(body.get("title") or f"Harness {r['id']}: {r['prompt'][:120]}"),
+            summary_text=r.get("reply") or r.get("prompt") or "",
+            actor=user["username"],
+            source_ref=r["id"],
+            severity=int(body.get("severity") or 7),
+        )
+
+
+@app.get("/api/v1/harness/runs/{run_id}/export")
+def harness_run_export(run_id: str, user=User):
+    try:
+        with db() as conn:
+            return harness.export_run_pack(conn, run_id)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@app.post("/api/v1/harness/arena")
+def harness_model_arena(body: dict = Body(...), user=User):
+    prompt = store.text(body.get("prompt"), 3000)
+    if not prompt:
+        raise HTTPException(422, "Prompt is required")
+    entries = body.get("entries") if isinstance(body.get("entries"), list) else []
+    agent_slug = store.text(body.get("agent_slug"), 60) or "investigator"
+    dry_run = bool(body.get("dry_run", True))
+    tz_offset = int(body.get("tz_offset") or 0)
+    try:
+        with db() as conn:
+            return harness.run_model_arena(
+                conn, prompt=prompt, actor=user["username"], entries=entries,
+                agent_slug=agent_slug, dry_run=dry_run, tz_minutes=tz_offset,
+            )
+    except ai.AIError as exc:
+        raise HTTPException(UPSTREAM_FAILED, str(exc)) from exc
 
 
 @app.get("/api/v1/harness/skills/{slug}/export")
@@ -1775,6 +1821,8 @@ def council_session_stream(body: dict = Body(...), user=User):
     allow_subagents = bool(body.get("allow_subagents", True))
     enable_loop = bool(body.get("enable_loop", False))
     max_loop_rounds = max(1, min(3, int(body.get("max_loop_rounds") or 2)))
+    enable_voting = bool(body.get("enable_voting", True))
+    dry_run = bool(body.get("dry_run", False))
     tz_offset = int(body.get("tz_offset") or 0)
 
     def gen():
@@ -1792,6 +1840,8 @@ def council_session_stream(body: dict = Body(...), user=User):
                     allow_subagents=allow_subagents,
                     enable_loop=enable_loop,
                     max_loop_rounds=max_loop_rounds,
+                    enable_voting=enable_voting,
+                    dry_run=dry_run,
                     tz_minutes=tz_offset,
                 ):
                     yield f"data: {json.dumps(ev, default=str)}\n\n"
@@ -1821,6 +1871,32 @@ def council_session_execute_stream(session_id: str, body: dict = Body(default={}
             yield f"data: {json.dumps({'type': 'error', 'error': str(exc)[:400]})}\n\n"
 
     return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.post("/api/v1/council/sessions/{session_id}/interject")
+def council_session_interject(session_id: str, body: dict = Body(...), user=User):
+    try:
+        return council.interject(session_id, str(body.get("text") or ""), user["username"])
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.post("/api/v1/council/sessions/{session_id}/promote")
+def council_session_promote(session_id: str, user=User):
+    try:
+        with db() as conn:
+            return council.promote_session_to_incident(conn, session_id, user["username"])
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@app.get("/api/v1/council/sessions/{session_id}/export")
+def council_session_export(session_id: str, user=User):
+    try:
+        with db() as conn:
+            return council.export_session_pack(conn, session_id)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
 
 
 app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")

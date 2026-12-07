@@ -117,7 +117,49 @@ BUILTIN_MEMBERS: list[dict[str, Any]] = [
         "specialty": "Guarded containment proposals, server remediation commands, impact assessment, and rollback planning.",
         "enabled": True,
     },
+    {
+        "slug": "skeptic",
+        "name": "Devil's Advocate (FP Skeptic)",
+        "role": "member",
+        "agent_slug": "triage",
+        "specialty": "Adversarial false-positive challenger: tests alternative benign explanations (proxies, scanners, cron jobs, health checks), challenges weak citations, and prevents alert fatigue.",
+        "enabled": True,
+    },
 ]
+
+_INTERJECTIONS: dict[str, list[dict]] = {}
+
+
+def interject(session_id: str, text: str, actor: str) -> dict:
+    """Queue a live Human-in-the-Council interjection for an active deliberation/execution session."""
+    clean = store.text(text, 2000)
+    if not clean:
+        raise ValueError("Interjection text is required")
+    item = {"text": clean, "actor": actor, "ts": now()}
+    _INTERJECTIONS.setdefault(session_id, []).append(item)
+    return item
+
+
+def _drain_interjections(conn, session_id: str, seq: int) -> tuple[int, list[dict], str]:
+    items = _INTERJECTIONS.pop(session_id, [])
+    if not items:
+        return seq, [], ""
+    events = []
+    lines = []
+    for it in items:
+        seq += 1
+        events.append(_record_msg(
+            conn,
+            session_id=session_id,
+            seq=seq,
+            phase="human",
+            speaker_slug="analyst",
+            speaker_name=f"Analyst ({it['actor']})",
+            speaker_role="human",
+            content=it["text"],
+        ))
+        lines.append(f"- [{it['actor']}]: {it['text']}")
+    return seq, events, "\n\nLIVE HUMAN ANALYST INTERJECTION (HIGHEST PRIORITY — FOLLOW THIS GUIDANCE):\n" + "\n".join(lines)
 
 # Suggested model catalogs per provider kind so users can easily pick different models from the same provider
 SUGGESTED_MODELS: dict[str, list[str]] = {
@@ -489,6 +531,8 @@ def get_session(conn, session_id: str) -> dict | None:
             md["metadata"] = {}
         msgs.append(md)
     d["messages"] = msgs
+    all_text = (d.get("task") or "") + "\n" + (d.get("final_synthesis") or "") + "\n" + "\n".join(m.get("content") or "" for m in msgs)
+    d["entities"] = harness.extract_entities(all_text)
     return d
 
 
@@ -636,6 +680,8 @@ def _execute_plan_core(
     allow_subagents = bool(opts.get("allow_subagents", True))
     enable_loop = bool(opts.get("enable_loop", False))
     max_loop_rounds = max(1, min(3, int(opts.get("max_loop_rounds") or 2)))
+    enable_voting = bool(opts.get("enable_voting", True))
+    dry_run = bool(opts.get("dry_run", False))
 
     if plan_override:
         conn.execute(
@@ -697,6 +743,7 @@ def _execute_plan_core(
                     providers_override=chain,
                     allow_subagents=allow_subagents,
                     max_depth=2,
+                    dry_run=dry_run,
                 )
             children = []
             if run and run.get("id"):
@@ -761,6 +808,11 @@ def _execute_plan_core(
                 latency_ms=item["latency_ms"],
             )
 
+    # Drain any live analyst interjections before Orchestrator Final Synthesis
+    seq, human_evs, human_note = _drain_interjections(conn, session_id, seq)
+    for he in human_evs:
+        yield he
+
     # Phase 4: Orchestrator Final Synthesis
     conn.execute("UPDATE council_sessions SET status = 'synthesizing' WHERE id = ?", (session_id,))
     conn.commit()
@@ -788,7 +840,7 @@ def _execute_plan_core(
             },
             {
                 "role": "user",
-                "content": f"ORIGINAL TASK:\n{session['task']}\n\nVERIFIED AGENT REPORTS:\n{findings_blob}",
+                "content": f"ORIGINAL TASK:\n{session['task']}{human_note}\n\nVERIFIED AGENT REPORTS:\n{findings_blob}",
             },
         ],
         purpose="council:synthesis",
@@ -884,6 +936,93 @@ def _execute_plan_core(
                 latency_ms=int((time.monotonic() - t_ref) * 1000),
             )
 
+    # Optional Phase 6: Weighted Consensus Voting across Council Seats
+    if enable_voting:
+        voters = [m for m in members if m["role"] != "orchestrator"][:4] or [orchestrator]
+        yield {"type": "phase", "phase": "voting", "label": f"Council casting weighted consensus votes ({len(voters)} seats)…"}
+
+        def _cast_vote(slot: int, m: dict) -> dict:
+            with db.connect() as v_conn:
+                vchain = resolve_member_chain(v_conn, m, routing_mode=routing_mode, slot_index=slot + 1)
+                raw_v, vp, vm, _, _ = _council_chat(
+                    v_conn,
+                    vchain,
+                    [
+                        {
+                            "role": "system",
+                            "content": (
+                                f"You are {m['name']} ({m['specialty']}) casting your final Council Consensus Vote.\n"
+                                "Return ONLY valid JSON:\n"
+                                '{"verdict": "TRUE_POSITIVE"|"FALSE_POSITIVE"|"NEEDS_ESCALATION"|"BENIGN_ACTIVITY", '
+                                '"confidence": 0-100, "rationale": "1 crisp sentence explaining your vote"}'
+                            ),
+                        },
+                        {"role": "user", "content": f"MISSION:\n{session['task']}\n\nFINAL SYNTHESIS:\n{synth_text[:3000]}"},
+                    ],
+                    purpose=f"council:vote:{m['slug']}",
+                    actor=actor,
+                    session_id=session_id,
+                )
+            obj = _extract_json(raw_v) or {}
+            verdict = str(obj.get("verdict") or "NEEDS_ESCALATION").upper()
+            if verdict not in ("TRUE_POSITIVE", "FALSE_POSITIVE", "NEEDS_ESCALATION", "BENIGN_ACTIVITY"):
+                verdict = "NEEDS_ESCALATION"
+            conf = max(10, min(100, int(obj.get("confidence") or 75)))
+            return {
+                "member_slug": m["slug"],
+                "member_name": m["name"],
+                "provider_name": vp,
+                "model_used": vm,
+                "verdict": verdict,
+                "confidence": conf,
+                "rationale": store.text(obj.get("rationale") or raw_v[:160], 240),
+            }
+
+        votes: list[dict] = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(voters))) as pool:
+            futs = [pool.submit(_cast_vote, i, m) for i, m in enumerate(voters)]
+            for fut in concurrent.futures.as_completed(futs):
+                votes.append(fut.result())
+
+        # Weighted tally by confidence
+        weights: dict[str, int] = {}
+        counts: dict[str, int] = {}
+        for v in votes:
+            weights[v["verdict"]] = weights.get(v["verdict"], 0) + v["confidence"]
+            counts[v["verdict"]] = counts.get(v["verdict"], 0) + 1
+        top_verdict = max(weights.items(), key=lambda kv: kv[1])[0] if weights else "NEEDS_ESCALATION"
+        total_w = sum(weights.values()) or 1
+        consensus_pct = round(100 * weights.get(top_verdict, 0) / total_w)
+        avg_conf = round(sum(v["confidence"] for v in votes) / len(votes)) if votes else 80
+        split_vote = len(counts) > 1 and consensus_pct < 70
+        consensus = {
+            "verdict": top_verdict,
+            "agreement_pct": consensus_pct,
+            "avg_confidence": avg_conf,
+            "split_vote": split_vote,
+            "counts": counts,
+            "votes": votes,
+        }
+        plan["_consensus"] = consensus
+        conn.execute("UPDATE council_sessions SET final_plan_json = ? WHERE id = ?", (json.dumps(plan), session_id))
+        conn.commit()
+        seq += 1
+        vote_md = "\n".join(
+            f"- **{v['member_name']}** (`{v['verdict']}`, {v['confidence']}% via `{v['model_used']}`): {v['rationale']}"
+            for v in votes
+        )
+        yield _record_msg(
+            conn,
+            session_id=session_id,
+            seq=seq,
+            phase="vote",
+            speaker_slug="consensus",
+            speaker_name=f"Council Consensus ({top_verdict.replace('_', ' ')} · {consensus_pct}%)",
+            speaker_role="orchestrator",
+            content=vote_md,
+            metadata={"consensus": consensus},
+        )
+
     grounding_scores = [int(r["run"].get("grounding_score", 100)) for r in exec_results if r.get("run")]
     avg_g = round(sum(grounding_scores) / len(grounding_scores)) if grounding_scores else 100
     total_tokens = sum(int(r["run"].get("total_tokens", 0)) for r in exec_results if r.get("run"))
@@ -912,6 +1051,8 @@ def run_council_stream(
     allow_subagents: bool = True,
     enable_loop: bool = False,
     max_loop_rounds: int = 2,
+    enable_voting: bool = True,
+    dry_run: bool = False,
     tz_minutes: int = 0,
 ):
     """Live SSE generator: Deliberation -> Orchestrator Decision -> (Optional Pause) -> Harness Execution -> Synthesis."""
@@ -1023,6 +1164,11 @@ def run_council_stream(
                     latency_ms=res["latency_ms"],
                 )
 
+        # Drain any live human analyst interjection before Orchestrator Decision
+        seq, human_evs, human_note = _drain_interjections(conn, session_id, seq)
+        for he in human_evs:
+            yield he
+
         # ── Phase 2: Orchestrator Final Decision (Task Allocation + Model Routing) ──
         conn.execute("UPDATE council_sessions SET status = 'deciding' WHERE id = ?", (session_id,))
         conn.commit()
@@ -1068,7 +1214,7 @@ def run_council_stream(
                         "Keep assignments focused (1 to 4 subtasks). Do not assign duplicate work."
                     ),
                 },
-                {"role": "user", "content": f"TASK:\n{task}\n\nCOUNCIL DISCUSSION:\n{transcript}"},
+                {"role": "user", "content": f"TASK:\n{task}{human_note}\n\nCOUNCIL DISCUSSION:\n{transcript}"},
             ],
             purpose="council:decision",
             actor=actor,
@@ -1081,6 +1227,8 @@ def run_council_stream(
             "allow_subagents": bool(allow_subagents),
             "enable_loop": bool(enable_loop),
             "max_loop_rounds": max(1, min(3, int(max_loop_rounds or 2))),
+            "enable_voting": bool(enable_voting),
+            "dry_run": bool(dry_run),
         }
         conn.execute(
             "UPDATE council_sessions SET final_plan_json = ?, ms = ? WHERE id = ?",
@@ -1149,3 +1297,61 @@ def execute_saved_plan_stream(
         conn.commit()
         yield {"type": "error", "error": str(exc)[:400]}
         raise
+
+
+def export_session_pack(conn, session_id: str) -> dict:
+    """Export a complete Markdown + JSON Executive Evidence Pack for a Council session."""
+    s = get_session(conn, session_id)
+    if not s:
+        raise ValueError("Council session not found")
+    ents = s.get("entities") or {}
+    cons = (s.get("final_plan") or {}).get("_consensus") or {}
+    md_lines = [
+        f"# CERBERUS AI Council Executive Report — {s['id']}",
+        "",
+        f"- **Status:** `{s['status']}` | **Grounding:** `{s['grounding_score']}%` | **Routing:** `{s['routing_mode']}`",
+        f"- **Actor:** `{s.get('actor') or '—'}` | **Created:** `{s.get('created_at') or '—'}` | **Duration:** `{(s.get('ms') or 0) / 1000:.1f}s`",
+    ]
+    if cons:
+        md_lines.append(f"- **Consensus Verdict:** `{cons.get('verdict')}` ({cons.get('agreement_pct')}% weighted agreement, avg confidence {cons.get('avg_confidence')}%)")
+    md_lines += [
+        "",
+        "## Council Mission",
+        s.get("task") or "",
+        "",
+        "## Orchestrator Final Synthesis",
+        s.get("final_synthesis") or s.get("error") or "(pending)",
+        "",
+        "## Extracted IOCs & Attack Entities",
+        f"- **IPs:** {', '.join(ents.get('ips') or []) or 'None'}",
+        f"- **CVEs:** {', '.join(ents.get('cves') or []) or 'None'}",
+        f"- **MITRE ATT&CK:** {', '.join(ents.get('mitre') or []) or 'None'}",
+        f"- **Referenced IDs:** {', '.join((ents.get('incidents') or []) + (ents.get('events') or []) + (ents.get('runs') or [])) or 'None'}",
+        "",
+        "## Council Transcript & Harness Traces",
+    ]
+    for m in (s.get("messages") or []):
+        run_tag = f" | Trace `{m['run_id']}`" if m.get("run_id") else ""
+        mod_tag = f" ({m['provider_name']} / {m['model_used']})" if m.get("model_used") else ""
+        md_lines += [f"### [{m['phase'].upper()}] {m['speaker_name']}{mod_tag}{run_tag}", m.get("content") or "", ""]
+    return {"id": s["id"], "entities": ents, "consensus": cons, "markdown": "\n".join(md_lines), "session": s}
+
+
+def promote_session_to_incident(conn, session_id: str, actor: str) -> dict:
+    """Promote a Council session's verified synthesis into a live CERBERUS incident."""
+    s = get_session(conn, session_id)
+    if not s:
+        raise ValueError("Council session not found")
+    cons = (s.get("final_plan") or {}).get("_consensus") or {}
+    verdict = cons.get("verdict") or "NEEDS_ESCALATION"
+    sev = 9 if verdict == "TRUE_POSITIVE" else (7 if verdict == "NEEDS_ESCALATION" else 4)
+    return harness.promote_to_incident(
+        conn,
+        title=f"Council {s['id']}: {s['task'][:120]}",
+        summary_text=s.get("final_synthesis") or s.get("task") or "",
+        actor=actor,
+        source_ref=s["id"],
+        severity=sev,
+        verdict=verdict.lower(),
+        confidence=f"{cons.get('avg_confidence', 80)}%",
+    )

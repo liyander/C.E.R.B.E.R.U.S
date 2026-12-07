@@ -1806,3 +1806,28 @@ dialog.modal input[type=text] { margin-bottom: 16px; }
   background: linear-gradient(180deg, color-mix(in srgb, var(--accent-soft) 28%, var(--surface)) 0%, var(--surface) 120px);
 }
 .council-verdict h2 { display: flex; align-items: center; gap: 8px; }
+
+/* IOC Entity Map, Consensus Voting Meter & A/B Model Arena */
+.ioc-groups { display: flex; flex-direction: column; gap: 10px; }
+.ioc-group { display: flex; align-items: flex-start; gap: 12px; flex-wrap: wrap; }
+.ioc-lbl { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); min-width: 112px; padding-top: 4px; }
+.ioc-list { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; flex: 1; }
+.ioc-chip {
+  display: inline-flex; align-items: center; gap: 5px; font-family: var(--mono); font-size: 12px; font-weight: 550;
+  padding: 3px 9px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--line-strong); color: var(--text);
+}
+.ioc-chip.ioc-ip:hover { border-color: var(--accent); color: var(--accent-text); background: var(--accent-soft); }
+.ioc-chip.ioc-mitre { border-color: var(--info-line, var(--accent-line)); background: var(--accent-soft); color: var(--accent-text); }
+.ioc-chip.ioc-cve { border-color: var(--bad-line); background: var(--bad-soft); color: var(--bad); }
+
+.cons-bar { height: 8px; border-radius: 999px; background: var(--surface-2); overflow: hidden; margin-bottom: 14px; border: 1px solid var(--line); }
+.cons-bar i { display: block; height: 100%; border-radius: 999px; background: var(--accent); transition: width .3s ease; }
+.cons-bar i.t-critical { background: var(--sev-critical); }
+.cons-bar i.t-ok { background: var(--ok); }
+.cons-bar i.t-high { background: var(--high); }
+.cons-votes { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px; }
+.cons-vote { padding: 10px 12px; border-radius: 9px; background: var(--surface-2); border: 1px solid var(--line); }
+
+.arena-slots { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px; }
+.arena-slot { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: 9px; background: var(--surface-2); border: 1px solid var(--line); }
+.arena-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); gap: 16px; }

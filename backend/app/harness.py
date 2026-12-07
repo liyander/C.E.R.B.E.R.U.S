@@ -840,7 +840,8 @@ def get_run(conn, run_id: str) -> dict | None:
             sd["output"] = sd["output_json"]
         steps.append(sd)
     d["steps"] = steps
-    d["children"] = [dict(c) for c in conn.execute("SELECT id, agent_slug, status, tool_calls, ms FROM harness_runs WHERE parent_run_id = ?", (run_id,)).fetchall()]
+    d["children"] = [dict(c) for c in conn.execute("SELECT id, agent_slug, status, tool_calls, ms, grounding_score FROM harness_runs WHERE parent_run_id = ?", (run_id,)).fetchall()]
+    d["entities"] = extract_entities((d.get("prompt") or "") + "\n" + (d.get("reply") or ""))
     return d
 
 
@@ -1196,7 +1197,7 @@ def execute_run_stream(conn, *, prompt: str, actor: str, agent_slug: str = "orch
                        fixtures: dict | None = None, depth: int = 0, resume_from: dict | None = None,
                        guidance: str = "", pause_on_proposal: bool = False,
                        providers_override: list[dict] | None = None,
-                       allow_subagents: bool = True, max_depth: int = 2):
+                       allow_subagents: bool = True, max_depth: int = 2, dry_run: bool = False):
     """Generator yielding live SSE-ready trace events while executing a durable, guarded agent run."""
     agent = get_agent(conn, agent_slug if not resume_from else resume_from["agent_slug"])
     providers = list(providers_override) if providers_override else resolve_providers(conn, agent)
@@ -1358,7 +1359,18 @@ def execute_run_stream(conn, *, prompt: str, actor: str, agent_slug: str = "orch
                 sig = (name, json.dumps(args, sort_keys=True))
                 t1 = time.monotonic()
                 cache_hit = False
-                if sig in asked:
+                tool_risk_tier = TOOL_RISK.get(name, "propose" if name.startswith("mcp__") else "read-only")
+                if dry_run and RISK_ORDER.get(tool_risk_tier, 0) >= 1:
+                    raw_out = json.dumps({
+                        "dry_run": True,
+                        "simulated": True,
+                        "tool": name,
+                        "risk_tier": tool_risk_tier,
+                        "note": "SHADOW / DRY-RUN MODE: Action was simulated and NOT executed against production.",
+                        "would_execute_args": args,
+                    })
+                    yield emit_step("guardrail", f"dry_run:{name}", "ok", args, {"simulated": True, "risk_tier": tool_risk_tier})
+                elif sig in asked:
                     raw_out = json.dumps({"error": "Duplicate lookup; use the earlier result."})
                 elif fixtures is not None:
                     raw_out = json.dumps(fixtures.get(name, {"note": "No fixture data for this tool"}), default=str)
@@ -2028,3 +2040,188 @@ def execute_loop_stream(
         finish_run(conn, parent_id, status="failed", error=str(exc)[:600], total_steps=seq, ms=int((time.monotonic() - started) * 1000))
         yield {"type": "error", "error": str(exc)[:400]}
         raise
+
+
+# ── IOC / Entity Extraction, Incident Promotion, Evidence Pack Export & A/B Model Arena ──
+
+_RE_IPV4 = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")
+_RE_CVE = re.compile(r"\bCVE-\d{4}-\d{4,7}\b", re.I)
+_RE_MITRE = re.compile(r"\bT1\d{3}(?:\.\d{3})?\b")
+_RE_INC = re.compile(r"\bINC-\d+\b")
+_RE_EVT = re.compile(r"\bEVT-[A-Za-z0-9_-]+\b")
+_RE_RUN = re.compile(r"\bRUN-[A-Za-z0-9]+\b")
+
+
+def extract_entities(text: str) -> dict[str, list[str]]:
+    """Extract IOCs, CVEs, MITRE ATT&CK techniques, and CERBERUS IDs from text."""
+    s = str(text or "")
+    def _uniq(vals: list[str], upper: bool = False) -> list[str]:
+        seen, out = set(), []
+        for v in vals:
+            k = v.upper() if upper else v
+            if k not in seen:
+                seen.add(k)
+                out.append(k)
+        return out[:24]
+    return {
+        "ips": _uniq(_RE_IPV4.findall(s)),
+        "cves": _uniq(_RE_CVE.findall(s), upper=True),
+        "mitre": _uniq(_RE_MITRE.findall(s), upper=True),
+        "incidents": _uniq(_RE_INC.findall(s), upper=True),
+        "events": _uniq(_RE_EVT.findall(s)),
+        "runs": _uniq(_RE_RUN.findall(s), upper=True),
+    }
+
+
+def promote_to_incident(
+    conn,
+    *,
+    title: str,
+    summary_text: str,
+    actor: str,
+    source_ref: str = "",
+    severity: int = 7,
+    verdict: str = "",
+    confidence: str = "",
+    source_ip: str = "",
+    technique: str = "",
+) -> dict:
+    """Create a durable CERBERUS incident from a Harness run or Council verdict."""
+    ts = now()
+    ents = extract_entities(summary_text)
+    ip = source_ip or (ents["ips"][0] if ents["ips"] else "")
+    tech = technique or (ents["mitre"][0] if ents["mitre"] else "")
+    sev = max(1, min(10, int(severity or 7)))
+    clean_title = store.text(title, 180) or f"AI Investigation Finding ({source_ref or 'Harness'})"
+    full_summary = store.text(f"[{source_ref}] {summary_text}" if source_ref else summary_text, 4000)
+    cur = conn.execute(
+        """INSERT INTO incidents
+           (title, status, severity, source_ip, rule_id, first_seen, last_seen, event_count, summary,
+            ai_verdict, ai_confidence, ai_reason, ai_technique, triaged_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (
+            clean_title, "open", sev, ip, f"ai:{source_ref or 'harness'}", ts, ts, 1, full_summary,
+            store.text(verdict or "true_positive", 40), store.text(confidence or "high", 20),
+            store.text(f"Promoted from {source_ref} by {actor}", 200), tech, ts,
+        ),
+    )
+    inc_id = cur.lastrowid
+    audit(conn, actor, "incident.promoted_from_ai", {"incident_id": inc_id, "source_ref": source_ref})
+    conn.commit()
+    return {"incident_id": inc_id, "title": clean_title, "severity": sev, "source_ip": ip, "technique": tech}
+
+
+def export_run_pack(conn, run_id: str) -> dict:
+    """Build a board-ready Markdown + JSON Evidence Pack for a Harness run."""
+    r = get_run(conn, run_id)
+    if not r:
+        raise ValueError("Run not found")
+    ents = extract_entities((r.get("prompt") or "") + "\n" + (r.get("reply") or ""))
+    md_lines = [
+        f"# CERBERUS AI Harness Evidence Pack — {r['id']}",
+        "",
+        f"- **Agent:** `{r['agent_slug']}` | **Model:** `{r.get('model') or '—'}` | **Status:** `{r['status']}`",
+        f"- **Grounding Score:** `{r['grounding_score']}%` | **Tool Calls:** `{r['tool_calls']}` | **Policy Blocks:** `{r['policy_blocks']}`",
+        f"- **Actor:** `{r.get('actor') or '—'}` | **Started:** `{r.get('started_at') or '—'}` | **Duration:** `{(r.get('ms') or 0) / 1000:.1f}s`",
+        f"- **Activated Skills:** {', '.join(f'`{s}`' for s in (r.get('skill_slugs') or [])) or 'None'}",
+        "",
+        "## Mission Prompt",
+        r.get("prompt") or "",
+        "",
+        "## Agent Findings & Verdict",
+        r.get("reply") or r.get("error") or "(no output)",
+        "",
+        "## Extracted IOCs & Entities",
+        f"- **IPs:** {', '.join(ents['ips']) or 'None'}",
+        f"- **CVEs:** {', '.join(ents['cves']) or 'None'}",
+        f"- **MITRE ATT&CK:** {', '.join(ents['mitre']) or 'None'}",
+        f"- **Referenced IDs:** {', '.join(ents['incidents'] + ents['events'] + ents['runs']) or 'None'}",
+        "",
+        f"## Execution Trace ({len(r.get('steps') or [])} steps)",
+    ]
+    for st in (r.get("steps") or []):
+        md_lines.append(f"- `#{st['seq']}` **{st['kind']}** · `{st['name']}` — `{st['status']}` ({st.get('latency_ms') or 0} ms)")
+    return {"id": r["id"], "entities": ents, "markdown": "\n".join(md_lines), "run": r}
+
+
+def run_model_arena(
+    conn,
+    *,
+    prompt: str,
+    actor: str,
+    entries: list[dict],
+    agent_slug: str = "investigator",
+    dry_run: bool = True,
+    tz_minutes: int = 0,
+) -> dict:
+    """A/B Model Arena: run the exact same SOC prompt across 2-3 (provider_id, model) slots in parallel."""
+    from . import db as _db
+    prompt = store.text(prompt, 3000)
+    if not prompt:
+        raise ValueError("Arena prompt is required")
+    rows = conn.execute("SELECT * FROM ai_providers ORDER BY is_active DESC, id ASC").fetchall()
+    raw_provs = [{**dict(r), "api_key": decrypt(r["api_key"], DATA_DIR)} for r in rows]
+    if not raw_provs:
+        raise ai.AIError("No AI provider configured.")
+    by_id = {p["id"]: p for p in raw_provs}
+
+    slots: list[dict] = []
+    for item in (entries or [])[:3]:
+        if not isinstance(item, dict):
+            continue
+        pid = item.get("provider_id")
+        base = by_id.get(int(pid)) if pid not in (None, "", 0, "0") and int(pid) in by_id else raw_provs[0]
+        m = store.text(item.get("model"), 120) or base.get("model", "")
+        slots.append({**base, "model": m})
+    if len(slots) < 2:
+        # Auto-pick 2 distinct providers/models from configured providers
+        slots = [raw_provs[0]]
+        if len(raw_provs) > 1:
+            slots.append(raw_provs[1])
+        else:
+            slots.append({**raw_provs[0]})
+
+    def _bench(slot: dict) -> dict:
+        t0 = time.monotonic()
+        try:
+            with _db.connect() as sub_conn:
+                r = execute_run(
+                    sub_conn, prompt=prompt, actor=actor, agent_slug=agent_slug,
+                    trigger_source="arena", tz_minutes=tz_minutes,
+                    providers_override=[slot], allow_subagents=False, dry_run=dry_run,
+                )
+            return {
+                "provider_name": slot["name"],
+                "model": slot["model"],
+                "run_id": r["id"],
+                "status": r["status"],
+                "grounding_score": r["grounding_score"],
+                "tool_calls": r["tool_calls"],
+                "policy_blocks": r["policy_blocks"],
+                "total_tokens": r.get("total_tokens", 0),
+                "ms": r.get("ms") or int((time.monotonic() - t0) * 1000),
+                "reply": r.get("reply") or r.get("error") or "",
+                "entities": extract_entities(r.get("reply") or ""),
+            }
+        except Exception as exc:
+            return {
+                "provider_name": slot["name"],
+                "model": slot["model"],
+                "run_id": "",
+                "status": "failed",
+                "grounding_score": 0,
+                "tool_calls": 0,
+                "policy_blocks": 0,
+                "total_tokens": 0,
+                "ms": int((time.monotonic() - t0) * 1000),
+                "reply": f"Error: {str(exc)[:300]}",
+                "entities": {},
+            }
+
+    results: list[dict] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(slots)) as pool:
+        futs = [pool.submit(_bench, s) for s in slots]
+        for fut in futs:
+            results.append(fut.result())
+
+    return {"prompt": prompt, "agent_slug": agent_slug, "dry_run": dry_run, "results": results}
