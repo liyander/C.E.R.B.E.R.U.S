@@ -278,9 +278,9 @@ PURPOSES = {"chat": "Analyst chat", "brief": "Page summaries", "watch": "AI watc
 
 
 @contextmanager
-def usage(purpose: str, actor: str = ""):
+def usage(purpose: str, actor: str = "", run_id: str = ""):
     """Label the model calls made inside this block: what they are for and who asked. One block is one agent run."""
-    token = _usage.set({"purpose": purpose, "actor": str(actor or ""), "run": uuid.uuid4().hex[:12]})
+    token = _usage.set({"purpose": purpose, "actor": str(actor or ""), "run": run_id or uuid.uuid4().hex[:12]})
     try:
         yield
     finally:

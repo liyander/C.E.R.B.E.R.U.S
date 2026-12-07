@@ -467,7 +467,17 @@
     state.aiModel = o.ai_provider ? (o.ai_provider.model || o.ai_provider.name) : '';
     state.aiTools = o.ai_tools || [];
   }
-  async function loadOverview() { const o = await api('/overview'); setBadges(o); return o; }
+  let overviewCache = { ts: 0, data: null };
+  async function loadOverview(force = false) {
+    if (!force && overviewCache.data && Date.now() - overviewCache.ts < 15000) {
+      setBadges(overviewCache.data);
+      return overviewCache.data;
+    }
+    const o = await api('/overview');
+    overviewCache = { ts: Date.now(), data: o };
+    setBadges(o);
+    return o;
+  }
 
   const page = (title, sub, actions, body, crumb = '') => `
     <div class="page">${crumb}
@@ -4620,7 +4630,7 @@ Authorization: Bearer &lt;token&gt;
       view.scrollTop = 0;
       $('.shell').classList.add('loading');
     }
-    const overview = loadOverview();
+    const overview = loadOverview(key === 'overview' || soft);
     overview.catch(() => {});
     try {
       const result = await views[key]({ id, sub, params: new URLSearchParams(query), overview });

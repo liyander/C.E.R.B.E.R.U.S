@@ -1074,7 +1074,7 @@ def _chat_with_fallback(conn, providers: list[dict], messages: list[dict], tool_
     last_err = None
     for idx, prov in enumerate(providers):
         try:
-            with ai.usage_context(conn, purpose=purpose, actor=actor, run_id=run_id):
+            with ai.usage(purpose, actor, run_id=run_id):
                 msg = ai.chat_completion(prov, messages, tool_specs)
             return msg, prov.get("model", ""), (f"Failover to {prov['name']} ({prov['model']})" if idx > 0 else "")
         except ai.AIError as exc:
@@ -1214,7 +1214,11 @@ def execute_run_stream(conn, *, prompt: str, actor: str, agent_slug: str = "orch
         if ("*" in allowed_set or tname in allowed_set or tname.startswith("mcp__")) and trisk <= agent_risk:
             tool_specs.append(sp)
     if fixtures is not None:
-        known_by_name = {t["function"]["name"]: t for t in tools.BASE_TOOLS + [x[1] for x in tools.GRAFANA_TOOLS] + tools.WAZUH_TOOLS + tools.SNORT_TOOLS + tools.OPENAPPSEC_TOOLS + tools.EXTRA_TOOLS}
+        pool = list(getattr(tools, "BASE_TOOLS", [])) + [x[1] for x in getattr(tools, "GRAFANA_TOOLS", [])]
+        for attr in ("WAZUH_TOOLS", "SNORT_TOOLS", "OPENAPPSEC_TOOLS", "EXTRA_TOOLS", "SSH_TOOLS"):
+            for item in getattr(tools, attr, []):
+                pool.append(item[1] if isinstance(item, tuple) else item)
+        known_by_name = {t["function"]["name"]: t for t in pool if isinstance(t, dict) and "function" in t}
         have = {t["function"]["name"] for t in tool_specs}
         for fname in fixtures:
             if fname in known_by_name and fname not in have:
