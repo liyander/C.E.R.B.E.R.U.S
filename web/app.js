@@ -338,16 +338,16 @@
 
   const NAV = [
     ['', [['dashboard', 'Dashboard', 'grid'], ['overview', 'Overview', 'home']]],
-    ['Investigate', [['console', 'Enforcer console', 'chat'], ['harness', 'AI Harness', 'cpu'], ['council', 'AI Council', 'users'], ['timeline', 'Timeline', 'clock'], ['incidents', 'Incidents', 'alert'], ['queue', 'Queue', 'inbox'], ['events', 'Events', 'list'], ['ip', 'IP lookup', 'globe'], ['approvals', 'Approvals', 'check']]],
-    ['Monitor', [['watch', 'AI watch', 'eye'], ['forecast', 'Attack forecast', 'radar'], ['logs', 'Logs', 'terminal'], ['infrastructure', 'Infrastructure', 'activity'], ['assets', 'Assets', 'server'],
-      ['risk', 'Asset risk', 'shield'], ['vulns', 'Vulnerability priority', 'layers'], ['patches', 'Patch plan', 'tool']]],
+    ['Investigate', [['console', 'Enforcer console', 'chat'], ['harness', 'AI Harness', 'cpu'], ['council', 'AI Council', 'users'], ['detections', 'Detection & MITRE', 'radar'], ['timeline', 'Timeline', 'clock'], ['incidents', 'Incidents', 'alert'], ['queue', 'Queue', 'inbox'], ['events', 'Events', 'list'], ['ip', 'IP lookup', 'globe'], ['approvals', 'Approvals', 'check']]],
+    ['Monitor', [['watch', 'AI watch', 'eye'], ['threat-map', 'Attack Graph & Map', 'globe'], ['forecast', 'Attack forecast', 'radar'], ['logs', 'Logs', 'terminal'], ['infrastructure', 'Infrastructure', 'activity'], ['assets', 'Assets', 'server'],
+      ['risk', 'Asset risk', 'shield'], ['vulns', 'Vulnerability priority', 'layers'], ['patches', 'Patch plan', 'tool'], ['compliance', 'Compliance & Ops', 'gauge']]],
     ['Administer', [['users', 'Users', 'users', true], ['announcements', 'Announcements', 'megaphone', true],
       ['providers', 'AI providers', 'spark', true], ['ai-usage', 'AI usage', 'gauge', true], ['integrations', 'Integrations', 'plug', true], ['servers', 'Servers', 'terminal', true], ['threat-alerts', 'Threat alerts', 'bell', true],
       ['reports', 'Reports', 'mail', true], ['audit', 'Audit log', 'clock', true]]],
   ];
   const closedGroups = () => pref.get('navclosed', '').split(',').filter(Boolean);
   const ADMIN_VIEWS = new Set(NAV.flatMap(([, items]) => items).filter((item) => item[3]).map((item) => item[0]));
-  const TITLES = { account: 'My account', ...Object.fromEntries(NAV.flatMap(([, items]) => items).map(([id, text]) => [id, text])) };
+  const TITLES = { account: 'My account', 'war-room': 'Incident War Room', ...Object.fromEntries(NAV.flatMap(([, items]) => items).map(([id, text]) => [id, text])) };
 
   const activeApp = () => state.apps.find((a) => a.id === pref.get('app', 'all')) || null;
   const appLogo = (a, dot = true) => `<span class="app-logo"><img src="${esc(a.logo)}" alt="" width="18" height="18">${dot ? `<i class="${a.connected ? 'on' : 'off'}" title="${a.connected ? 'Connected' : 'Not connected yet'}"></i>` : ''}</span>`;
@@ -3459,6 +3459,278 @@ Authorization: Bearer &lt;token&gt;
       modelDatalist + kpis + tabs + body);
   };
 
+  function renderAttackGraphSvg(graph) {
+    const nodes = (graph && graph.nodes) || [];
+    const edges = (graph && graph.edges) || [];
+    if (!nodes.length) return empty('No attack graph nodes yet', 'Once incidents or alerts are correlated, CERBERUS maps attacker IPs, incidents, assets, CVEs, and Council runs here.', '', 'globe');
+    const cols = { attacker: 0, incident: 1, asset: 2, cve: 2, council: 0 };
+    const buckets = [[], [], []];
+    nodes.forEach((n) => buckets[cols[n.kind] ?? 1].push(n));
+    const W = 920;
+    const maxRows = Math.max(1, ...buckets.map((b) => b.length));
+    const H = Math.max(240, maxRows * 68 + 44);
+    const colX = [110, 460, 800];
+    const pos = {};
+    buckets.forEach((b, ci) => {
+      const gap = H / (b.length + 1);
+      b.forEach((n, ri) => { pos[n.id] = { x: colX[ci], y: gap * (ri + 1) }; });
+    });
+    const fillMap = { attacker: 'var(--bad-soft)', incident: 'var(--warn-soft)', asset: 'var(--accent-soft)', cve: 'var(--bad-soft)', council: 'var(--ok-soft, var(--accent-soft))' };
+    const strokeMap = { attacker: 'var(--sev-critical)', incident: 'var(--high)', asset: 'var(--accent)', cve: 'var(--bad)', council: 'var(--ok)' };
+    const edgeSvg = edges.map((e) => {
+      const a = pos[e.from], b = pos[e.to];
+      if (!a || !b) return '';
+      const mx = (a.x + b.x) / 2;
+      return `<path d="M${a.x} ${a.y} C${mx} ${a.y} ${mx} ${b.y} ${b.x} ${b.y}" fill="none" stroke="var(--line-strong)" stroke-width="1.8" opacity=".85"/>`
+        + (e.label ? `<text x="${mx}" y="${(a.y + b.y) / 2 - 5}" text-anchor="middle" font-size="10.5" fill="var(--muted)">${esc(e.label)}</text>` : '');
+    }).join('');
+    const nodeSvg = nodes.map((n) => {
+      const p = pos[n.id];
+      const w = 176, h = 42;
+      const body = `<g class="ag-node" transform="translate(${p.x - w / 2},${p.y - h / 2})">
+        <rect width="${w}" height="${h}" rx="9" fill="${fillMap[n.kind] || 'var(--surface-2)'}" stroke="${strokeMap[n.kind] || 'var(--line-strong)'}" stroke-width="1.5"/>
+        <text x="12" y="16" font-size="9.5" font-weight="700" fill="var(--muted)" text-transform="uppercase">${esc(n.kind.toUpperCase())}</text>
+        <text x="12" y="32" font-size="12" font-weight="600" fill="var(--text)">${esc(n.label.slice(0, 22))}</text></g>`;
+      return n.href ? `<a href="${esc(n.href)}">${body}</a>` : body;
+    }).join('');
+    return `<div class="ag-wrap"><svg viewBox="0 0 ${W} ${H}" class="ag-svg">${edgeSvg}${nodeSvg}</svg></div>`;
+  }
+
+  function renderGeoMapSvg(geo) {
+    const markers = (geo && geo.markers) || [];
+    const proj = (lat, lon) => [((lon + 180) / 360) * 800, ((90 - lat) / 180) * 380];
+    const grid = [1, 2, 3, 4, 5].map((i) => `<line x1="${i * 133}" y1="0" x2="${i * 133}" y2="380" stroke="var(--line)" stroke-dasharray="3 4"/>`).join('')
+      + [1, 2, 3].map((i) => `<line x1="0" y1="${i * 95}" x2="800" y2="${i * 95}" stroke="var(--line)" stroke-dasharray="3 4"/>`).join('');
+    const dots = markers.map((m) => {
+      const [x, y] = proj(m.lat, m.lon);
+      const r = Math.min(14, 4 + Math.sqrt(m.count) * 1.4);
+      const col = m.max_sev >= 8 ? 'var(--sev-critical)' : m.max_sev >= 6 ? 'var(--high)' : 'var(--accent)';
+      return `<a href="#/ip?q=${encodeURIComponent(m.ip)}"><circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${(r + 5).toFixed(1)}" fill="${col}" opacity=".18"/>
+        <circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${r.toFixed(1)}" fill="${col}" stroke="var(--surface)" stroke-width="1.5"><title>${esc(`${m.ip} — ${m.city ? `${m.city}, ` : ''}${m.country} (${m.count} events · ${m.isp})`)}</title></circle></a>`;
+    }).join('');
+    return `<div class="ag-wrap"><svg viewBox="0 0 800 380" class="ag-svg">
+      <rect width="800" height="380" rx="10" fill="var(--surface-2)"/>
+      ${grid}
+      <text x="14" y="22" font-size="11" fill="var(--muted)">Global Attack Origins (${markers.length} geolocated public IPs · hover or click any marker to pivot)</text>
+      ${dots || '<text x="400" y="195" text-anchor="middle" font-size="13" fill="var(--muted)">No public external attacker IPs geolocated yet.</text>'}
+    </svg></div>`;
+  }
+
+  views.detections = async ({ params }) => {
+    const d = await api('/studio/detections');
+    const tab = ['mitre', 'rules', 'iocs'].includes(params.get('tab')) ? params.get('tab') : 'mitre';
+    const ms = d.mitre.summary;
+    const kpis = `<div class="stats app-stats" style="--n:4">
+      <div class="card stat kpi still"><div class="kpi-top"><span>Active ATT&amp;CK techniques</span><div class="ico">${icon('radar', 16)}</div></div><b>${ms.active_techniques} / ${ms.total_techniques}</b><small>Observed across incidents</small></div>
+      <div class="card stat kpi still"><div class="kpi-top"><span>Custom detection rules</span><div class="ico">${icon('shield', 16)}</div></div><b>${d.rules.length}</b><small>Sigma · Wazuh · Loki · Snort</small></div>
+      <div class="card stat kpi still"><div class="kpi-top"><span>IOC Watchlist entries</span><div class="ico">${icon('globe', 16)}</div></div><b>${d.iocs.length}</b><small>Manual + Feodo Tracker C2 feed</small></div>
+      <div class="card stat kpi still t-${d.iocs.some((x) => x.hit_count > 0) ? 'critical' : 'ok'}"><div class="kpi-top"><span>Watchlist hits</span><div class="ico">${icon('alert', 16)}</div></div><b>${d.iocs.reduce((a, b) => a + (b.hit_count || 0), 0)}</b><small>Matched in event store</small></div>
+    </div>`;
+    const tabs = `<nav class="harness-tabs">
+      <a class="${tab === 'mitre' ? 'on' : ''}" href="#/detections?tab=mitre">${icon('radar', 15)}<span>MITRE ATT&amp;CK Heatmap</span><span class="ht-cnt">${ms.active_techniques}</span></a>
+      <a class="${tab === 'rules' ? 'on' : ''}" href="#/detections?tab=rules">${icon('spark', 15)}<span>AI Detection Rule Generator</span><span class="ht-cnt">${d.rules.length}</span></a>
+      <a class="${tab === 'iocs' ? 'on' : ''}" href="#/detections?tab=iocs">${icon('globe', 15)}<span>IOC Watchlist &amp; Feeds</span><span class="ht-cnt">${d.iocs.length}</span></a>
+    </nav>`;
+
+    let body = '';
+    if (tab === 'mitre') {
+      body = `<div class="card card-pad"><div class="section-head" style="margin-bottom:14px"><h2>MITRE ATT&amp;CK Enterprise Coverage Heatmap</h2><span class="muted small">Heat reflects incident volume &amp; severity; green dot indicates custom detection rule coverage.</span></div>
+        <div class="mitre-grid">${d.mitre.tactics.map((t) => `<div class="mitre-col">
+          <div class="mitre-th"><b>${esc(t.name)}</b><small class="mono">${esc(t.id)}</small></div>
+          ${t.techniques.map((c) => {
+            const lvl = c.hits === 0 ? 'h0' : c.max_sev >= 8 ? 'h3' : c.hits >= 3 ? 'h2' : 'h1';
+            return `<div class="mitre-cell ${lvl}" title="${esc(`${c.id} ${c.name}: ${c.hits} incident(s), ${c.rules} custom rule(s)`)}">
+              <div class="row" style="justify-content:space-between"><span class="mono small">${esc(c.id)}</span>${c.rules ? '<span class="mitre-rdot" title="Custom rule active"></span>' : ''}</div>
+              <b>${esc(c.name)}</b>
+              <small>${c.hits ? `${c.hits} hit${c.hits === 1 ? '' : 's'} · sev ${c.max_sev}` : 'No hits'}</small>
+            </div>`;
+          }).join('')}
+        </div>`).join('')}</div></div>`;
+    } else if (tab === 'rules') {
+      const genForm = `<section class="card harness-hero">
+        <div class="hh-head"><div class="hh-title"><div class="hh-ico">${icon('spark', 20)}</div>
+          <div><h2>AI Detection Rule Generator</h2><p>Draft production-ready Sigma YAML, Wazuh XML, Loki LogQL, or Snort rules from any incident or threat pattern, test against historical events, and save.</p></div></div></div>
+        <form data-form="studio-rule-gen">
+          <div class="hh-controls">
+            <label class="fl" style="min-width:150px"><span>Rule format</span><select name="format"><option value="sigma">Sigma YAML</option><option value="wazuh">Wazuh XML</option><option value="loki">Loki LogQL</option><option value="snort">Snort Signature</option></select></label>
+            <label class="fl" style="flex:1;min-width:240px"><span>Optional source incident</span><select name="incident_id"><option value="">None — describe threat below</option>${d.incidents.map((i) => `<option value="${i.id}">INC-${i.id} (sev ${i.severity}): ${esc(i.title.slice(0, 70))}</option>`).join('')}</select></label>
+          </div>
+          <div class="hh-prompt-bar">
+            ${icon('shield', 18)}
+            <input type="text" name="prompt" required placeholder="e.g. Detect SSH brute force followed by successful root login within 10 minutes">
+            <button class="btn primary">${icon('spark', 15)} Generate rule</button>
+          </div>
+          <div class="form-error" style="margin-top:8px"></div>
+        </form>
+        <div id="studio-rule-draft" hidden style="margin-top:16px"></div>
+      </section>`;
+      const list = d.rules.length ? `<div class="harness-grid">${d.rules.map((r) => `<article class="card harness-card">
+        <header><div><h3>${esc(r.name)}</h3><div class="row" style="gap:6px;margin-top:4px"><span class="badge info">${esc(r.format.toUpperCase())}</span>${r.mitre_technique ? `<span class="badge">${esc(r.mitre_technique)}</span>` : ''}<span class="badge ${r.severity >= 8 ? 'critical' : 'high'}">sev ${r.severity}</span></div></div></header>
+        <pre style="margin:0 18px 14px;max-height:200px;overflow:auto;font-size:12px;background:var(--surface-2);padding:10px;border-radius:8px;border:1px solid var(--line)">${esc(r.rule_body)}</pre>
+        <footer><span class="muted small">By ${esc(r.created_by)} · ${ago(r.created_at)}</span><span class="spacer"></span>
+          <button class="btn sm ghost" data-action="copy-text" data-text="${esc(r.rule_body)}">${icon('copy', 14)} Copy</button>
+          <button class="btn sm ghost danger-text" data-action="studio-rule-delete" data-id="${r.id}">${icon('trash', 14)}</button></footer>
+      </article>`).join('')}</div>` : empty('No saved detection rules yet', 'Generate a Sigma, Wazuh, Loki, or Snort rule above to start building your detection library.', '', 'shield');
+      body = genForm + list;
+    } else {
+      const addForm = `<section class="card card-pad" style="margin-bottom:18px">
+        <div class="section-head" style="margin-bottom:10px"><h2>IOC Watchlist &amp; Public Threat Feed Sync</h2>
+          <button type="button" class="btn primary" data-action="studio-ioc-sync">${icon('radar', 15)} Sync Feodo Tracker C2 Feed</button></div>
+        <form data-form="studio-ioc">
+          <div class="row">
+            <select name="kind" style="width:120px"><option value="ip">IPv4</option><option value="domain">Domain</option><option value="hash">SHA256/MD5</option><option value="cve">CVE</option></select>
+            <input type="text" name="value" required style="flex:1;min-width:180px" placeholder="e.g. 185.220.101.5 or CVE-2024-6387">
+            <input type="text" name="tags" style="width:180px" placeholder="tags: c2, scanner">
+            <input type="text" name="notes" style="flex:1;min-width:180px" placeholder="Context / rationale">
+            <button class="btn primary">${icon('plus', 15)} Add IOC</button>
+          </div><div class="form-error"></div>
+        </form></section>`;
+      const rows = d.iocs.map((i) => `<tr>
+        <td><span class="badge info">${esc(i.kind.toUpperCase())}</span></td>
+        <td class="mono">${i.kind === 'ip' ? `<a class="link" href="#/ip?q=${encodeURIComponent(i.value)}">${esc(i.value)}</a>` : esc(i.value)}</td>
+        <td><span class="badge">${esc(i.source)}</span></td>
+        <td class="num">${i.confidence}%</td>
+        <td class="num">${i.hit_count ? `<span class="badge critical">${i.hit_count} hits</span>` : '<span class="muted">0</span>'}</td>
+        <td class="wrap muted small">${esc(i.tags || i.notes || '—')}</td>
+        <td class="nowrap"><button class="btn sm ghost danger-text" data-action="studio-ioc-delete" data-id="${i.id}">${icon('trash', 14)}</button></td></tr>`).join('');
+      body = addForm + (rows ? `<div class="card"><div class="table-scroll"><table><tr><th>Type</th><th>Value</th><th>Source</th><th class="num">Conf</th><th class="num">Matches</th><th>Notes</th><th></th></tr>${rows}</table></div></div>`
+        : empty('Watchlist empty', 'Add an IOC above or click Sync Feodo Tracker C2 Feed to import live botnet C2 IPs.', '', 'globe'));
+    }
+    return page('Detection & MITRE ATT&CK', 'Interactive MITRE ATT&CK coverage heatmap, AI Detection Rule Generator (Sigma/Wazuh/Loki/Snort), and live IOC Watchlist.', '', kpis + tabs + body);
+  };
+
+  views['threat-map'] = async () => {
+    const d = await api('/studio/threat-map');
+    const incRows = (d.open_incidents || []).map((i) => `<tr class="clickable" data-href="#/war-room/${i.id}">
+      <td class="mono"><b>INC-${i.id}</b></td>
+      <td><span class="badge ${i.severity >= 8 ? 'critical' : i.severity >= 6 ? 'high' : 'medium'}">sev ${i.severity}</span></td>
+      <td class="wrap">${esc(i.title)}</td>
+      <td class="mono">${esc(i.source_ip || '—')}</td>
+      <td>${i.ai_technique ? `<span class="badge info">${esc(i.ai_technique)}</span>` : '—'}</td>
+      <td class="nowrap"><a class="btn sm primary" href="#/war-room/${i.id}">Open War Room →</a></td></tr>`).join('');
+    const countries = (d.geo.top_countries || []).map((c) => `<span class="ioc-chip">${esc(c.country)} <b>${c.count}</b></span>`).join('');
+    return page('Attack Graph & GeoIP Map', 'Interactive attack-path relationship graph, global GeoIP threat origins, and Incident War Rooms.', '',
+      `<div class="card card-pad" style="margin-bottom:18px">
+        <div class="section-head" style="margin-bottom:10px"><h2>${icon('radar', 17)} Interactive Attack Path Graph</h2><span class="muted small">Click any node to pivot into IP Lookup, Incident War Room, Assets, CVEs, or AI Council.</span></div>
+        ${renderAttackGraphSvg(d.graph)}
+      </div>
+      <div class="card card-pad" style="margin-bottom:18px">
+        <div class="section-head" style="margin-bottom:10px"><h2>${icon('globe', 17)} Live GeoIP Threat Map</h2><span class="muted small">${d.geo.total_public_ips || 0} external attacker IP(s) observed</span></div>
+        ${renderGeoMapSvg(d.geo)}
+        ${countries ? `<div class="row" style="margin-top:12px;gap:6px;flex-wrap:wrap"><span class="muted small">Top origins:</span>${countries}</div>` : ''}
+      </div>
+      <div class="card"><div class="card-pad" style="padding-bottom:10px"><h2>Incident War Rooms</h2><p class="muted small" style="margin:3px 0 0">Open any incident in a dedicated War Room combining live timeline, attack graph, Council links, and ticket sync.</p></div>
+        ${incRows ? `<div class="table-scroll"><table><tr><th>ID</th><th>Severity</th><th>Incident</th><th>Source IP</th><th>MITRE</th><th></th></tr>${incRows}</table></div>` : '<p class="muted" style="padding:18px">No active incidents.</p>'}</div>`);
+  };
+
+  views['war-room'] = async ({ id }) => {
+    const d = await api(`/studio/war-room/${encodeURIComponent(id)}`);
+    const inc = d.incident;
+    const sevTone = inc.severity >= 8 ? 'critical' : inc.severity >= 6 ? 'high' : 'medium';
+    const acts = `<a class="btn primary" href="#/council">${icon('users', 15)} Convene AI Council</a>`
+      + `<a class="btn" href="#/incidents/${inc.id}">Classic Incident View</a>`;
+    return page(`War Room · INC-${inc.id}`, inc.title, acts,
+      `<div class="stats app-stats" style="--n:4">
+        <div class="card stat kpi still t-${sevTone}"><div class="kpi-top"><span>Severity &amp; Status</span><div class="ico">${icon('alert', 16)}</div></div><b class="raw stat-text">Sev ${inc.severity} · ${esc(inc.status)}</b><small>${esc(inc.ai_verdict || 'pending triage')}</small></div>
+        <div class="card stat kpi still"><div class="kpi-top"><span>Primary Source IP</span><div class="ico">${icon('globe', 16)}</div></div><b class="raw stat-text mono">${esc(inc.source_ip || '—')}</b><small>${inc.source_ip ? `<a class="link" href="#/ip?q=${encodeURIComponent(inc.source_ip)}">Open IP Lookup →</a>` : 'Internal'}</small></div>
+        <div class="card stat kpi still"><div class="kpi-top"><span>MITRE Technique</span><div class="ico">${icon('shield', 16)}</div></div><b class="raw stat-text mono">${esc(inc.ai_technique || '—')}</b><small>${d.events.length} correlated events</small></div>
+        <div class="card stat kpi still"><div class="kpi-top"><span>Linked Tickets</span><div class="ico">${icon('inbox', 16)}</div></div><b>${d.tickets.length}</b><small>${d.related_council.length} Council session(s)</small></div>
+      </div>
+      <div class="card card-pad" style="margin-bottom:16px"><h2>Incident Summary</h2><p style="margin:6px 0 0;white-space:pre-wrap">${esc(inc.summary)}</p></div>
+      ${entityMapCard(d.entities)}
+      <div class="card card-pad" style="margin-bottom:16px"><h2>Attack Path</h2>${renderAttackGraphSvg(d.graph)}</div>
+      <div class="grid-2" style="margin-bottom:16px">
+        <div class="card card-pad"><h2>External Ticketing Sync (GitHub / Jira / Webhook)</h2>
+          <form data-form="studio-ticket" data-incident="${inc.id}" style="margin-top:10px">
+            <div class="row" style="margin-bottom:8px">
+              <select name="provider" style="width:130px"><option value="github">GitHub Issue</option><option value="jira">Jira</option><option value="webhook">Webhook</option></select>
+              <input type="text" name="target" required style="flex:1" placeholder="owner/repo or webhook URL">
+            </div>
+            <div class="row"><input type="password" name="token" style="flex:1" placeholder="API Token / PAT (optional for webhook)"><button class="btn primary sm">${icon('plus', 14)} Sync Ticket</button></div>
+            <div class="form-error"></div>
+          </form>
+          ${d.tickets.length ? `<div style="margin-top:12px">${d.tickets.map((t) => `<div class="row" style="padding:6px 0;border-top:1px solid var(--line)"><span class="badge info">${esc(t.provider)}</span><b class="mono">${esc(t.external_key)}</b>${t.external_url && t.external_url.startsWith('http') ? `<a class="link small" target="_blank" rel="noopener" href="${esc(t.external_url)}">Open ↗</a>` : ''}<span class="muted small" style="margin-left:auto">${ago(t.created_at)}</span></div>`).join('')}</div>` : ''}
+        </div>
+        <div class="card card-pad"><h2>Linked Council Verdicts &amp; Notes</h2>
+          ${d.related_council.length ? d.related_council.map((c) => `<div class="row" style="padding:6px 0;border-bottom:1px solid var(--line)"><a class="link mono" href="#/council/${esc(c.id)}">${esc(c.id)}</a><span class="badge">${esc(c.status)}</span><span class="muted small">${c.grounding_score}% grounded</span></div>`).join('') : '<p class="muted small">No linked Council sessions yet.</p>'}
+          ${d.notes.slice(0, 4).map((n) => `<div style="padding:8px 0;border-top:1px solid var(--line)"><b>${esc(n.author)}</b> <span class="muted small">${ago(n.created_at)}</span><div class="small" style="margin-top:2px">${esc(n.body.slice(0, 260))}</div></div>`).join('')}
+        </div>
+      </div>`,
+      `<div class="crumb"><a href="#/threat-map">Attack Graph &amp; Map</a><span>/</span><span>War Room INC-${inc.id}</span></div>`);
+  };
+
+  views.compliance = async ({ params }) => {
+    const d = await api('/studio/ops');
+    const tab = ['posture', 'llmops', 'chatops', 'schedules'].includes(params.get('tab')) ? params.get('tab') : 'posture';
+    const admin = isAdmin();
+    const comp = d.compliance;
+    const cooled = (d.provider_health || []).filter((p) => p.status === 'cooldown').length;
+    const kpis = `<div class="stats app-stats" style="--n:4">
+      <div class="card stat kpi still t-${comp.overall_score >= 80 ? 'ok' : 'medium'}"><div class="kpi-top"><span>Compliance Readiness</span><div class="ico">${icon('shield', 16)}</div></div><b>${comp.overall_score}%</b><small>CIS · NIST CSF · ISO 27001</small></div>
+      <div class="card stat kpi still t-${cooled ? 'high' : 'ok'}"><div class="kpi-top"><span>Provider Health</span><div class="ico">${icon('cpu', 16)}</div></div><b>${(d.provider_health || []).length - cooled} / ${(d.provider_health || []).length}</b><small>${cooled ? `${cooled} in 60s rate-limit cooldown` : 'All LLM endpoints healthy'}</small></div>
+      <div class="card stat kpi still"><div class="kpi-top"><span>ChatOps Channels</span><div class="ico">${icon('chat', 16)}</div></div><b>${(d.chatops || []).length}</b><small>Slack · Discord · Teams</small></div>
+      <div class="card stat kpi still"><div class="kpi-top"><span>Council Schedules</span><div class="ico">${icon('clock', 16)}</div></div><b>${(d.council_schedules || []).filter((s) => s.enabled).length} active</b><small>Autonomous executive briefings</small></div>
+    </div>`;
+    const tabs = `<nav class="harness-tabs">
+      <a class="${tab === 'posture' ? 'on' : ''}" href="#/compliance?tab=posture">${icon('shield', 15)}<span>Compliance Scorecard</span><span class="ht-cnt">${comp.overall_score}%</span></a>
+      <a class="${tab === 'llmops' ? 'on' : ''}" href="#/compliance?tab=llmops">${icon('gauge', 15)}<span>Model Leaderboard &amp; Health</span><span class="ht-cnt">${(d.leaderboard || []).length}</span></a>
+      <a class="${tab === 'chatops' ? 'on' : ''}" href="#/compliance?tab=chatops">${icon('chat', 15)}<span>ChatOps (Slack/Discord/Teams)</span><span class="ht-cnt">${(d.chatops || []).length}</span></a>
+      <a class="${tab === 'schedules' ? 'on' : ''}" href="#/compliance?tab=schedules">${icon('clock', 15)}<span>Scheduled Council Briefings</span><span class="ht-cnt">${(d.council_schedules || []).length}</span></a>
+    </nav>`;
+
+    let body = '';
+    if (tab === 'posture') {
+      body = `<div class="card"><div class="card-pad" style="padding-bottom:10px"><div class="section-head" style="margin:0"><div><h2>CIS / NIST CSF / ISO 27001 Hardening Scorecard</h2><p class="muted small" style="margin:3px 0 0">Computed live from MFA adoption, SSH host-key pinning, audit logs, AI grounding, detection rules, and incident SLA hygiene.</p></div>
+        <button type="button" class="btn primary" data-action="studio-compliance-export" data-md="${esc(comp.markdown)}">${icon('download', 15)} Export Auditor Report (.md)</button></div></div>
+        <div class="table-scroll"><table><tr><th>Framework</th><th>Control</th><th class="num">Score</th><th>Status</th><th>Live Evidence</th></tr>
+        ${comp.controls.map((c) => `<tr><td class="mono small">${esc(c.framework)}</td><td><b>${esc(c.control)}</b></td><td class="num"><b>${c.score}%</b></td>
+          <td><span class="badge ${c.status === 'pass' ? 'ok' : c.status === 'warn' ? 'medium' : 'critical'}">${esc(c.status.toUpperCase())}</span></td>
+          <td class="wrap muted small">${esc(c.detail)}</td></tr>`).join('')}
+        </table></div></div>`;
+    } else if (tab === 'llmops') {
+      const pRows = (d.provider_health || []).map((p) => `<tr><td><b>#${p.id} ${esc(p.name)}</b></td><td class="mono">${esc(p.model)}</td>
+        <td><span class="badge ${p.status === 'healthy' ? 'ok' : 'high'}">${p.status === 'healthy' ? 'Healthy' : `Cooldown (${p.cooldown_remaining_s}s)`}</span></td>
+        <td class="num">${p.recent_failures}</td><td class="wrap muted small">${esc(p.last_error || '—')}</td></tr>`).join('');
+      const lRows = (d.leaderboard || []).map((m) => `<tr><td class="mono"><b>${esc(m.model)}</b></td><td>${esc(m.provider)}</td><td class="num">${m.calls}</td>
+        <td class="num">${m.avg_grounding === null ? '—' : `<span class="badge ${m.avg_grounding >= 90 ? 'ok' : 'medium'}">${m.avg_grounding}%</span>`}</td>
+        <td class="num">${m.avg_ms ? `${(m.avg_ms / 1000).toFixed(2)}s` : '—'}</td><td class="num">${m.fallbacks}</td>
+        <td class="num">${(m.total_tokens || 0).toLocaleString()}</td><td class="num mono">$${m.est_cost_usd.toFixed(4)}</td></tr>`).join('');
+      body = `<div class="card" style="margin-bottom:18px"><div class="card-pad" style="padding-bottom:10px"><h2>Provider Rate-Limit Cooldowns &amp; Health</h2><p class="muted small" style="margin:3px 0 0">Providers returning 429/5xx are automatically placed on a 60-second cooldown across Harness &amp; Council.</p></div>
+        <div class="table-scroll"><table><tr><th>Provider</th><th>Default Model</th><th>Status</th><th class="num">Failures</th><th>Last Error</th></tr>${pRows}</table></div></div>
+        <div class="card"><div class="card-pad" style="padding-bottom:10px"><h2>Model Accuracy, Latency &amp; Cost Leaderboard</h2></div>
+        ${lRows ? `<div class="table-scroll"><table><tr><th>Model</th><th>Provider</th><th class="num">Calls</th><th class="num">Avg Grounding</th><th class="num">Avg Latency</th><th class="num">Fallbacks</th><th class="num">Tokens</th><th class="num">Est. Cost</th></tr>${lRows}</table></div>` : '<p class="muted" style="padding:18px">Run Harness or Council investigations to populate model benchmarks.</p>'}</div>`;
+    } else if (tab === 'chatops') {
+      const form = admin ? `<section class="card card-pad" style="margin-bottom:18px"><h2>Connect Slack, Discord, or Microsoft Teams ChatOps</h2>
+        <form data-form="studio-chatops" style="margin-top:10px"><div class="row">
+          <input type="text" name="name" required style="width:180px" placeholder="e.g. #soc-alerts">
+          <select name="kind" style="width:140px"><option value="slack">Slack Webhook</option><option value="discord">Discord Webhook</option><option value="teams">Microsoft Teams</option><option value="webhook">Generic JSON</option></select>
+          <input type="url" name="url" required style="flex:1;min-width:240px" placeholder="https://hooks.slack.com/services/...">
+          <button class="btn primary">${icon('plus', 15)} Add channel</button>
+        </div><div class="form-error"></div></form></section>` : '';
+      const rows = (d.chatops || []).map((h) => `<tr><td><b>${esc(h.name)}</b></td><td><span class="badge info">${esc(h.kind)}</span></td>
+        <td class="mono small">${esc(h.url.slice(0, 48))}…</td><td>${h.last_error ? `<span class="badge critical">${esc(h.last_error.slice(0, 40))}</span>` : '<span class="badge ok">ready</span>'}</td>
+        <td class="nowrap">${admin ? `<button class="btn sm" data-action="studio-chatops-test" data-id="${h.id}">Send test</button> <button class="btn sm ghost danger-text" data-action="studio-chatops-delete" data-id="${h.id}">${icon('trash', 14)}</button>` : ''}</td></tr>`).join('');
+      body = form + (rows ? `<div class="card"><div class="table-scroll"><table><tr><th>Channel</th><th>Platform</th><th>Webhook</th><th>Status</th><th></th></tr>${rows}</table></div></div>`
+        : empty('No ChatOps channels connected', 'Add a Slack, Discord, or Teams incoming webhook above to receive real-time SOC alerts and Council verdicts.', '', 'chat'));
+    } else {
+      const form = admin ? `<section class="card card-pad" style="margin-bottom:18px"><h2>Schedule Autonomous AI Council Briefings</h2>
+        <form data-form="studio-council-sched" style="margin-top:10px"><div class="row" style="margin-bottom:8px">
+          <input type="text" name="name" required style="flex:1" placeholder="e.g. Morning SOC Executive Council Briefing">
+          <select name="trigger_kind" style="width:190px"><option value="daily">Daily Schedule (UTC)</option><option value="critical_incident">On Critical Incident</option></select>
+          <input type="number" name="hour_utc" min="0" max="23" value="8" style="width:90px" title="Hour UTC (0-23)">
+        </div>
+        <div class="row"><input type="text" name="task_template" required style="flex:1" placeholder="Summarize all critical incidents, SSH/WAF attacks, and overdue KEV patches from the last 24h">
+          <button class="btn primary">${icon('plus', 15)} Save schedule</button></div><div class="form-error"></div></form></section>` : '';
+      const rows = (d.council_schedules || []).map((s) => `<tr><td><b>${esc(s.name)}</b><div class="muted small">${esc(s.task_template)}</div></td>
+        <td><span class="badge info">${s.trigger_kind === 'daily' ? `Daily @ ${String(s.hour_utc).padStart(2, '0')}:00 UTC` : 'On Critical Incident'}</span></td>
+        <td>${s.last_run_at ? ago(s.last_run_at) : '<span class="muted small">Not run yet</span>'}</td>
+        <td class="nowrap">${admin ? `<label class="switch"><input type="checkbox" data-change="studio-sched-toggle" data-id="${s.id}" ${s.enabled ? 'checked' : ''}><span></span></label> <button class="btn sm ghost danger-text" data-action="studio-sched-delete" data-id="${s.id}">${icon('trash', 14)}</button>` : ''}</td></tr>`).join('');
+      body = form + (rows ? `<div class="card"><div class="table-scroll"><table><tr><th>Schedule &amp; Mission</th><th>Trigger</th><th>Last Run</th><th></th></tr>${rows}</table></div></div>`
+        : empty('No scheduled Council briefings', 'Create a daily or critical-incident Council schedule above to automate executive SOC briefings.', '', 'clock'));
+    }
+    return page('Compliance, ChatOps & LLM Ops', 'CIS/NIST/ISO compliance scorecard, Model Accuracy & Cost Leaderboard, Provider Cooldowns, ChatOps, and Scheduled Council Briefings.', '', kpis + tabs + body);
+  };
+
   views.dashboard = async () => {
     const d = await api('/dashboard');
     const t = d.threat;
@@ -4578,6 +4850,51 @@ Authorization: Bearer &lt;token&gt;
     'panel-modal'(el) { openPanelModal(el.dataset.pid, el.dataset.tab || 'view'); },
     'panel-csv'(el) { exportPanelCsv(el.dataset.pid); },
     'save-soc-memory'(el) { openQuickMemoryModal(el.dataset.text || ''); },
+    async 'studio-ioc-sync'() {
+      const r = await api('/studio/iocs/sync', { method: 'POST' });
+      toast(`Feodo Tracker synced: +${r.added} IPs (${r.hits} event hits)`);
+      route({ soft: true });
+    },
+    async 'studio-ioc-delete'(el) {
+      await api(`/studio/iocs/${el.dataset.id}`, { method: 'DELETE' });
+      toast('IOC removed');
+      route({ soft: true });
+    },
+    async 'studio-rule-delete'(el) {
+      await api(`/studio/rules/${el.dataset.id}`, { method: 'DELETE' });
+      toast('Detection rule deleted');
+      route({ soft: true });
+    },
+    async 'studio-rule-test'() {
+      const ta = $('#draft-rule-body');
+      if (!ta) return;
+      const r = await api('/studio/rules/test', { method: 'POST', body: { rule_body: ta.value } });
+      const out = $('#draft-rule-test-out');
+      if (out) out.innerHTML = `<span class="badge ${r.matches ? 'high' : 'ok'}">${r.matches} match(es) across last ${r.tested_events} stored events</span>`;
+    },
+    'studio-compliance-export'(el) {
+      const blob = new Blob([el.dataset.md || ''], { type: 'text/markdown' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'cerberus-compliance-report.md';
+      a.click();
+      toast('Downloaded cerberus-compliance-report.md');
+    },
+    async 'studio-chatops-test'(el) {
+      const r = await api(`/studio/chatops/${el.dataset.id}/test`, { method: 'POST' });
+      toast(r.errors && r.errors.length ? `Error: ${r.errors[0]}` : 'Test notification sent');
+      route({ soft: true });
+    },
+    async 'studio-chatops-delete'(el) {
+      await api(`/studio/chatops/${el.dataset.id}`, { method: 'DELETE' });
+      toast('ChatOps channel removed');
+      route({ soft: true });
+    },
+    async 'studio-sched-delete'(el) {
+      await api(`/studio/council-schedules/${el.dataset.id}`, { method: 'DELETE' });
+      toast('Council schedule deleted');
+      route({ soft: true });
+    },
     async 'council-promote'(el) {
       const r = await api(`/council/sessions/${encodeURIComponent(el.dataset.session)}/promote`, { method: 'POST' });
       toast(`Incident #${r.incident_id} created from Council verdict`);
@@ -5014,6 +5331,54 @@ Authorization: Bearer &lt;token&gt;
         location.hash = `#/harness/${encodeURIComponent(finalRun.id)}`;
       }
     },
+    async 'studio-rule-gen'(f) {
+      const box = $('#studio-rule-draft');
+      box.hidden = false;
+      box.innerHTML = '<div class="live-trace-head"><span class="spinner"></span><b>Drafting detection rule with AI…</b></div>';
+      const r = await api('/studio/rules/generate', {
+        method: 'POST',
+        body: { format: f.format.value, incident_id: f.incident_id.value ? Number(f.incident_id.value) : null, prompt: f.prompt.value.trim() },
+      });
+      box.innerHTML = `<form data-form="studio-rule-save" class="card card-pad" style="background:var(--surface-2)">
+        <div class="grid-2" style="margin-bottom:10px">
+          <div class="field"><label>Rule Name</label><input type="text" name="name" required value="${esc(r.name)}"></div>
+          <div class="field"><label>MITRE Technique</label><input type="text" name="mitre_technique" value="${esc(r.mitre_technique || '')}"></div>
+        </div>
+        <input type="hidden" name="format" value="${esc(r.format)}"><input type="hidden" name="severity" value="${r.severity}">
+        <div class="field"><label>${esc(r.format.toUpperCase())} Rule Body</label><textarea id="draft-rule-body" name="rule_body" rows="8" style="font-family:var(--mono);font-size:12.5px">${esc(r.rule_body)}</textarea></div>
+        <div class="row" style="justify-content:space-between;margin-top:10px">
+          <div class="row"><button type="button" class="btn sm" data-action="studio-rule-test">${icon('play', 14)} Test against events</button><span id="draft-rule-test-out"></span></div>
+          <button class="btn primary">${icon('check', 15)} Save rule to library</button>
+        </div><div class="form-error"></div></form>`;
+    },
+    async 'studio-rule-save'(f) {
+      await api('/studio/rules', { method: 'POST', body: { name: f.name.value.trim(), format: f.format.value, mitre_technique: f.mitre_technique.value.trim(), severity: Number(f.severity.value || 7), rule_body: f.rule_body.value } });
+      toast('Detection rule saved');
+      route({ soft: true });
+    },
+    async 'studio-ioc'(f) {
+      await api('/studio/iocs', { method: 'POST', body: { kind: f.kind.value, value: f.value.value.trim(), tags: f.tags.value.trim(), notes: f.notes.value.trim() } });
+      f.reset();
+      toast('IOC added to watchlist');
+      route({ soft: true });
+    },
+    async 'studio-ticket'(f) {
+      const r = await api(`/studio/war-room/${f.dataset.incident}/ticket`, { method: 'POST', body: { provider: f.provider.value, target: f.target.value.trim(), token: f.token.value.trim() } });
+      toast(`Ticket ${r.external_key} synced`);
+      route({ soft: true });
+    },
+    async 'studio-chatops'(f) {
+      await api('/studio/chatops', { method: 'POST', body: { name: f.name.value.trim(), kind: f.kind.value, url: f.url.value.trim() } });
+      f.reset();
+      toast('ChatOps webhook saved');
+      route({ soft: true });
+    },
+    async 'studio-council-sched'(f) {
+      await api('/studio/council-schedules', { method: 'POST', body: { name: f.name.value.trim(), trigger_kind: f.trigger_kind.value, hour_utc: Number(f.hour_utc.value || 8), task_template: f.task_template.value.trim() } });
+      f.reset();
+      toast('Council schedule saved');
+      route({ soft: true });
+    },
     async 'council-interject'(f) {
       const text = f.text.value.trim();
       if (!text || !f.dataset.session) return;
@@ -5284,6 +5649,10 @@ Authorization: Bearer &lt;token&gt;
   };
 
   const changes = {
+    async 'studio-sched-toggle'(el) {
+      await api(`/studio/council-schedules/${el.dataset.id}/toggle`, { method: 'POST', body: { enabled: el.checked } });
+      toast(el.checked ? 'Council schedule enabled' : 'Council schedule paused');
+    },
     async 'council-member-toggle'(el) {
       await api(`/council/members/${encodeURIComponent(el.dataset.slug)}`, { method: 'PUT', body: { enabled: el.checked } });
       toast(el.checked ? 'Council seat enabled' : 'Council seat disabled');

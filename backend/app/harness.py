@@ -1072,16 +1072,22 @@ def resolve_providers(conn, agent: dict) -> list[dict]:
 
 
 def _chat_with_fallback(conn, providers: list[dict], messages: list[dict], tool_specs, *, purpose: str, actor: str, run_id: str) -> tuple[dict, str, str]:
-    """Call primary provider; automatically fail over to secondary provider(s) on AIError."""
+    """Call primary provider; automatically fail over to secondary provider(s) on AIError with 60s rate-limit cooldowns."""
+    from . import soc_studio
+    ordered = soc_studio.deprioritize_cooled_providers(list(providers))
     last_err = None
-    for idx, prov in enumerate(providers):
+    for idx, prov in enumerate(ordered):
         try:
             with ai.usage(purpose, actor, run_id=run_id):
                 msg = ai.chat_completion(prov, messages, tool_specs)
+            if prov.get("id"):
+                soc_studio.record_provider_success(prov["id"])
             return msg, prov.get("model", ""), (f"Failover to {prov['name']} ({prov['model']})" if idx > 0 else "")
         except ai.AIError as exc:
             last_err = exc
-            if idx + 1 < len(providers):
+            if prov.get("id"):
+                soc_studio.record_provider_error(prov["id"], prov.get("name", ""), str(exc))
+            if idx + 1 < len(ordered):
                 continue
             raise last_err
     raise ai.AIError("No AI providers available")

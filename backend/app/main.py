@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import accounts, ai, alerting, apps, auth, council, dashboard, demo, detections, grafana, harness, insights, intel, incident_ops, openappsec, patches, predict, remote, reports, response, timeline, triage, mailer, store, tools, watch, wazuh
+from . import accounts, ai, alerting, apps, auth, council, dashboard, demo, detections, grafana, harness, insights, intel, incident_ops, openappsec, patches, predict, remote, reports, response, soc_studio, timeline, triage, mailer, store, tools, watch, wazuh
 from .db import DATA_DIR, ROOT, audit, db, get_integration, get_setting, init_db, now, set_integration, set_setting
 from .secrets_store import decrypt, encrypt
 
@@ -1897,6 +1897,179 @@ def council_session_export(session_id: str, user=User):
             return council.export_session_pack(conn, session_id)
     except ValueError as exc:
         raise HTTPException(404, str(exc)) from exc
+
+
+# ── SOC Studio: MITRE, Detection Rules, IOC Watchlist, Attack Graph, GeoIP Map, War Room, ChatOps, Compliance & LLM Ops ──
+
+@app.get("/api/v1/studio/detections")
+def studio_detections(user=User):
+    with db() as conn:
+        return {
+            "mitre": soc_studio.mitre_heatmap(conn),
+            "rules": soc_studio.list_detection_rules(conn),
+            "iocs": soc_studio.list_iocs(conn),
+            "incidents": [dict(r) for r in conn.execute("SELECT id, title, severity FROM incidents ORDER BY id DESC LIMIT 30").fetchall()],
+        }
+
+
+@app.post("/api/v1/studio/rules/generate")
+def studio_rule_generate(body: dict = Body(...), user=User):
+    try:
+        with db() as conn:
+            return soc_studio.generate_detection_rule(
+                conn,
+                prompt=str(body.get("prompt") or ""),
+                fmt=str(body.get("format") or "sigma"),
+                incident_id=int(body["incident_id"]) if body.get("incident_id") else None,
+                actor=user["username"],
+            )
+    except ai.AIError as exc:
+        raise HTTPException(UPSTREAM_FAILED, str(exc)) from exc
+
+
+@app.post("/api/v1/studio/rules/test")
+def studio_rule_test(body: dict = Body(...), user=User):
+    with db() as conn:
+        return soc_studio.test_detection_rule(conn, str(body.get("rule_body") or ""))
+
+
+@app.post("/api/v1/studio/rules")
+def studio_rule_save(body: dict = Body(...), user=User):
+    try:
+        with db() as conn:
+            return soc_studio.save_detection_rule(conn, body, user["username"])
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.delete("/api/v1/studio/rules/{rule_id}")
+def studio_rule_delete(rule_id: int, user=User):
+    with db() as conn:
+        conn.execute("DELETE FROM detection_rules WHERE id = ?", (rule_id,))
+        conn.commit()
+    return {"ok": True}
+
+
+@app.post("/api/v1/studio/iocs")
+def studio_ioc_save(body: dict = Body(...), user=User):
+    try:
+        with db() as conn:
+            return soc_studio.save_ioc(conn, body, user["username"])
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.delete("/api/v1/studio/iocs/{ioc_id}")
+def studio_ioc_delete(ioc_id: int, user=User):
+    with db() as conn:
+        conn.execute("DELETE FROM ioc_watchlist WHERE id = ?", (ioc_id,))
+        conn.commit()
+    return {"ok": True}
+
+
+@app.post("/api/v1/studio/iocs/sync")
+def studio_ioc_sync(user=User):
+    with db() as conn:
+        return soc_studio.sync_public_threat_feeds(conn, user["username"])
+
+
+@app.get("/api/v1/studio/threat-map")
+def studio_threat_map(user=User):
+    with db() as conn:
+        return {
+            "graph": soc_studio.attack_graph(conn),
+            "geo": soc_studio.geoip_attacks(conn),
+            "open_incidents": [dict(r) for r in conn.execute("SELECT id, title, severity, status, source_ip, ai_technique FROM incidents WHERE status != 'false_positive' ORDER BY severity DESC, id DESC LIMIT 20").fetchall()],
+        }
+
+
+@app.get("/api/v1/studio/war-room/{incident_id}")
+def studio_war_room(incident_id: int, user=User):
+    try:
+        with db() as conn:
+            return soc_studio.war_room(conn, incident_id)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@app.post("/api/v1/studio/war-room/{incident_id}/ticket")
+def studio_war_room_ticket(incident_id: int, body: dict = Body(...), user=User):
+    try:
+        with db() as conn:
+            return soc_studio.create_external_ticket(
+                conn,
+                incident_id=incident_id,
+                provider=str(body.get("provider") or "github"),
+                target=str(body.get("target") or ""),
+                token=str(body.get("token") or ""),
+                actor=user["username"],
+            )
+    except Exception as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.get("/api/v1/studio/ops")
+def studio_ops(user=User):
+    with db() as conn:
+        return {
+            "compliance": soc_studio.compliance_posture(conn),
+            "leaderboard": soc_studio.model_leaderboard(conn),
+            "provider_health": soc_studio.provider_health_report(conn),
+            "chatops": soc_studio.list_chatops(conn),
+            "council_schedules": soc_studio.list_council_schedules(conn),
+        }
+
+
+@app.post("/api/v1/studio/chatops")
+def studio_chatops_save(body: dict = Body(...), user=Admin):
+    try:
+        with db() as conn:
+            return soc_studio.save_chatops(conn, body)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.post("/api/v1/studio/chatops/{wid}/test")
+def studio_chatops_test(wid: int, user=Admin):
+    with db() as conn:
+        return soc_studio.send_chatops_notification(
+            conn, event_type="test", title="Test Notification",
+            body="CERBERUS ChatOps webhook is connected and ready for SOC alerts & Council verdicts.",
+            severity=5, webhook_id=wid,
+        )
+
+
+@app.delete("/api/v1/studio/chatops/{wid}")
+def studio_chatops_delete(wid: int, user=Admin):
+    with db() as conn:
+        conn.execute("DELETE FROM chatops_webhooks WHERE id = ?", (wid,))
+        conn.commit()
+    return {"ok": True}
+
+
+@app.post("/api/v1/studio/council-schedules")
+def studio_council_sched_save(body: dict = Body(...), user=Admin):
+    try:
+        with db() as conn:
+            return soc_studio.save_council_schedule(conn, body)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.post("/api/v1/studio/council-schedules/{sid}/toggle")
+def studio_council_sched_toggle(sid: int, body: dict = Body(...), user=Admin):
+    with db() as conn:
+        conn.execute("UPDATE council_schedules SET enabled = ? WHERE id = ?", (1 if body.get("enabled") else 0, sid))
+        conn.commit()
+    return {"ok": True}
+
+
+@app.delete("/api/v1/studio/council-schedules/{sid}")
+def studio_council_sched_delete(sid: int, user=Admin):
+    with db() as conn:
+        conn.execute("DELETE FROM council_schedules WHERE id = ?", (sid,))
+        conn.commit()
+    return {"ok": True}
 
 
 app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")

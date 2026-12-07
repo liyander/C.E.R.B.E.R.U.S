@@ -403,23 +403,29 @@ def _council_chat(
     actor: str,
     session_id: str,
 ) -> tuple[str, str, str, bool, str]:
-    """Call LLM with ordered fallback across same-provider models and cross-provider backups."""
+    """Call LLM with ordered fallback across same-provider models and cross-provider backups (with 60s cooldowns)."""
+    from . import soc_studio
     if not chain:
         raise ai.AIError("No AI provider is active. Configure one under AI Providers first.")
+    ordered = soc_studio.deprioritize_cooled_providers(list(chain))
     last_err = None
     attempts: list[str] = []
-    for idx, prov in enumerate(chain):
+    for idx, prov in enumerate(ordered):
         try:
             with ai.usage(purpose, actor, run_id=session_id):
                 msg = ai.chat_completion(prov, messages, None)
+            if prov.get("id"):
+                soc_studio.record_provider_success(prov["id"])
             content = (msg.get("content") or "").strip()
             fb_used = idx > 0
             fb_note = f"Fallback after {', '.join(attempts)} -> {prov['name']} ({prov['model']})" if fb_used else ""
             return content, prov.get("name", ""), prov.get("model", ""), fb_used, fb_note
         except ai.AIError as exc:
             last_err = exc
+            if prov.get("id"):
+                soc_studio.record_provider_error(prov["id"], prov.get("name", ""), str(exc))
             attempts.append(f"{prov.get('name', '?')}:{prov.get('model', '?')} ({str(exc)[:60]})")
-            if idx + 1 < len(chain):
+            if idx + 1 < len(ordered):
                 continue
             raise last_err
     raise ai.AIError("All providers in the council fallback chain failed.")

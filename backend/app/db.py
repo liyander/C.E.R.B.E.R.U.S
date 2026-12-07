@@ -265,6 +265,8 @@ def init_db() -> None:
         conn.executescript(harness.SCHEMA)
         from . import council
         conn.executescript(council.SCHEMA)
+        from . import soc_studio
+        conn.executescript(soc_studio.SCHEMA)
         _migrate(conn)
         harness.seed_defaults(conn)
         council.seed_defaults(conn)

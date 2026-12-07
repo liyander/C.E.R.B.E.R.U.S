@@ -1813,6 +1813,25 @@ dialog.modal input[type=text] { margin-bottom: 16px; }
 .arena-slot { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: 4px; background: var(--surface-2); border: 1px solid var(--line); }
 .arena-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); gap: 16px; }
 
+/* 16. SOC Studio — MITRE Heatmap & Attack Path Graph */
+.mitre-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(175px, 1fr)); gap: 10px; }
+.mitre-col { display: flex; flex-direction: column; gap: 6px; }
+.mitre-th { padding: 8px 10px; border-radius: 8px; background: var(--surface-2); border: 1px solid var(--line); }
+.mitre-th b { display: block; font-size: 12.5px; }
+.mitre-th small { font-size: 10.5px; color: var(--muted); }
+.mitre-cell { padding: 9px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface); display: flex; flex-direction: column; gap: 3px; }
+.mitre-cell b { font-size: 12.5px; line-height: 1.25; }
+.mitre-cell small { font-size: 11px; color: var(--muted); }
+.mitre-cell.h1 { background: color-mix(in srgb, var(--accent-soft) 55%, var(--surface)); border-color: var(--accent-line); }
+.mitre-cell.h2 { background: var(--warn-soft); border-color: var(--warn-line); }
+.mitre-cell.h3 { background: var(--bad-soft); border-color: var(--bad-line); }
+.mitre-rdot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); display: inline-block; }
+
+.ag-wrap { overflow-x: auto; border-radius: 10px; }
+.ag-svg { width: 100%; min-width: 640px; height: auto; display: block; }
+.ag-node { cursor: pointer; transition: opacity .12s; }
+.ag-node:hover { opacity: .85; }
+
 /* Workspace chrome */
 .sidebar {
   --panel: #19251f; --surface: #213128; --surface-2: #25362c;
