@@ -2743,7 +2743,8 @@ Authorization: Bearer &lt;token&gt;
       const waterfall = r.steps.map((s) => {
         const barW = s.latency_ms ? Math.max(3, Math.min(100, (s.latency_ms / maxMs) * 100)) : 0;
         const tone = s.status === 'blocked' || s.status === 'error' ? 'critical' : (STEP_TONE[s.kind] || '');
-        return `<details class="wf-step ${s.status === 'blocked' ? 'wf-blocked' : ''}">
+        const kindCls = `wf-kind-${String(s.kind || '').replace(/[^a-z]/g, '')}`;
+        return `<details class="wf-step ${kindCls} ${s.status === 'blocked' ? 'wf-blocked' : ''}">
           <summary>
             <span class="wf-seq">#${s.seq}</span>
             <span class="badge ${tone}">${esc(s.kind)}</span>
@@ -2767,8 +2768,13 @@ Authorization: Bearer &lt;token&gt;
           <div class="card stat kpi still"><div class="kpi-top"><span>Steps &amp; tools</span><div class="ico">${icon('cpu', 16)}</div></div><b>${r.tool_calls} / ${r.total_steps}</b><small>${r.policy_blocks ? `${r.policy_blocks} policy block(s)` : 'Zero policy violations'}</small></div>
           <div class="card stat kpi still"><div class="kpi-top"><span>Tokens used</span><div class="ico">${icon('gauge', 16)}</div></div><b>${(r.total_tokens || 0).toLocaleString()}</b><small>${r.skill_slugs.length ? `Skills: ${esc(r.skill_slugs.join(', '))}` : 'No skills triggered'}</small></div>
         </div>
-        <div class="card card-pad" style="margin-bottom:16px"><h2>Prompt</h2><p style="margin:8px 0 0;white-space:pre-wrap">${esc(r.prompt)}</p></div>
-        ${r.reply ? `<div class="card card-pad" style="margin-bottom:16px"><h2>Agent output</h2><div style="margin-top:10px">${md(r.reply)}</div></div>` : ''}
+        <div class="card card-pad" style="margin-bottom:16px">
+          <div class="section-head" style="margin-bottom:8px"><h2>Mission prompt</h2><div class="row">${r.skill_slugs.map((sk) => `<span class="badge info">${esc(sk)}</span>`).join('')}</div></div>
+          <p style="margin:0;white-space:pre-wrap;font-size:14.5px">${esc(r.prompt)}</p>
+        </div>
+        ${r.reply ? `<div class="card card-pad" style="margin-bottom:16px">
+          <div class="section-head" style="margin-bottom:10px"><h2>Agent findings &amp; verdict</h2><button type="button" class="btn sm ghost" data-action="copy-text" data-text="${esc(r.reply)}">${icon('copy', 14)} Copy report</button></div>
+          <div>${md(r.reply)}</div></div>` : ''}
         ${r.error ? `<div class="callout" style="margin-bottom:16px;border-color:var(--bad-line);background:var(--bad-soft);color:var(--bad)"><b>Error:</b> ${esc(r.error)}</div>` : ''}
         ${r.children && r.children.length ? `<div class="card card-pad" style="margin-bottom:16px"><h2>Delegated sub-agent runs</h2><div class="row" style="margin-top:10px">${r.children.map((c) => `<a class="btn sm" href="#/harness/${esc(c.id)}">${esc(c.id)} · ${esc(c.agent_slug)} (${esc(c.status)})</a>`).join('')}</div></div>` : ''}
         ${r.status === 'waiting_approval' || r.status === 'completed' ? `<div class="card card-pad" style="margin-bottom:16px">
@@ -2777,7 +2783,7 @@ Authorization: Bearer &lt;token&gt;
             <input type="text" name="guidance" style="flex:1;min-width:260px" placeholder="${r.status === 'waiting_approval' ? 'e.g. Approved — verify containment succeeded and summarize' : 'e.g. Now also check Snort alerts for the same source IP'}">
             <button class="btn primary">${icon('play', 14)} Resume run</button>
           </form></div>` : ''}
-        <div class="card"><div class="card-pad" style="padding-bottom:12px"><h2>Execution trace waterfall (${r.steps.length} steps)</h2></div>
+        <div class="card"><div class="card-pad" style="padding-bottom:12px"><h2>Execution trace waterfall (${r.steps.length} steps)</h2><p class="muted small" style="margin:3px 0 0">Click any step to inspect exact inputs, policy verdicts, and outputs.</p></div>
           <div class="wf-list">${waterfall || '<div class="muted" style="padding:20px">No trace steps recorded.</div>'}</div></div>`,
         `<div class="crumb"><a href="#/harness">AI Harness</a><span>/</span><span>${esc(r.id)}</span></div>`);
     }
@@ -2787,16 +2793,16 @@ Authorization: Bearer &lt;token&gt;
     const tab = ['runs', 'pipelines', 'skills', 'memory', 'triggers', 'agents', 'evals', 'mcp'].includes(params.get('tab')) ? params.get('tab') : 'runs';
     const st = d.stats;
     const admin = isAdmin();
-    const tabs = `<div class="tabs" style="margin-bottom:18px;flex-wrap:wrap">${[
-      ['runs', `Runs & Live Trace (${st.total_runs})`],
-      ['pipelines', `DAG Pipelines (${st.pipelines || 0})`],
-      ['skills', `SOC Skills (${st.active_skills}/${st.total_skills})`],
-      ['memory', `SOC Memory (${st.memories || 0})`],
-      ['triggers', `Auto-Triggers (${st.active_triggers || 0}/${(d.triggers || []).length})`],
-      ['agents', `Agents & Guardrails (${st.agents})`],
-      ['evals', `Replay & Evals (${d.scenarios.length})`],
-      ['mcp', `MCP (${d.mcp_servers.length})`],
-    ].map(([k, lbl]) => `<a class="${tab === k ? 'on' : ''}" href="#/harness?tab=${k}">${lbl}</a>`).join('')}</div>`;
+    const tabs = `<nav class="harness-tabs" aria-label="Harness sections">${[
+      ['runs', 'play', 'Runs & Live Trace', st.total_runs],
+      ['pipelines', 'activity', 'DAG Pipelines', st.pipelines || 0],
+      ['skills', 'spark', 'SOC Skills', `${st.active_skills}/${st.total_skills}`],
+      ['memory', 'database', 'SOC Memory', st.memories || 0],
+      ['triggers', 'clock', 'Auto-Triggers', `${st.active_triggers || 0}/${(d.triggers || []).length}`],
+      ['agents', 'shield', 'Agents & Guardrails', st.agents],
+      ['evals', 'check', 'Replay & Evals', d.scenarios.length],
+      ['mcp', 'plug', 'MCP', d.mcp_servers.length],
+    ].map(([k, ic, lbl, cnt]) => `<a class="${tab === k ? 'on' : ''}" href="#/harness?tab=${k}">${icon(ic, 15)}<span>${lbl}</span><span class="ht-cnt">${cnt}</span></a>`).join('')}</nav>`;
 
     const kpis = `<div class="stats app-stats" style="--n:4">
       <div class="card stat kpi still"><div class="kpi-top"><span>Total harness runs</span><div class="ico">${icon('cpu', 16)}</div></div><b>${st.total_runs}</b><small>${st.active_skills} skills · ${st.memories || 0} SOC memories</small></div>
@@ -2805,22 +2811,51 @@ Authorization: Bearer &lt;token&gt;
       <div class="card stat kpi still"><div class="kpi-top"><span>Auto-SOC &amp; Evals</span><div class="ico">${icon('check', 16)}</div></div><b class="raw stat-text">${st.eval_pass_rate === null ? `${st.active_triggers || 0} active` : `${st.eval_pass_rate}% pass`}</b><small>${st.active_triggers || 0} auto-triggers · ${st.mcp_tools} MCP tools</small></div>
     </div>`;
 
+    const MISSIONS = [
+      ['Hunt SSH intrusions (24h)', 'Hunt for SSH brute-force attempts and check if any attacker succeeded in the last 24 hours', 'ssh-brute-force'],
+      ['Triage open incidents', 'Triage our highest-severity open incidents, identify blast radius, and prioritize immediate actions', 'incident-triage'],
+      ['WAF Detect-mode hits', 'Check open-appsec WAF events for Detect-mode attacks that reached origin servers in the last 24 hours', 'waf-web-attack'],
+      ['Prioritize KEV patches', 'Prioritize overdue OS package upgrades and CISA KEV vulnerabilities across our machines', 'patch-prioritization'],
+      ['Wazuh FIM & rootkits', 'Hunt for unauthorized file changes, rootkit alerts, and hardening regressions in Wazuh', 'malware-fim-hunt'],
+    ];
+
     let body = '';
+    let mount = null;
     if (tab === 'runs') {
-      const launcher = `<div class="card card-pad" style="margin-bottom:18px">
-        <div class="section-head" style="margin-bottom:12px"><h2>Launch live streaming agent run</h2><span class="muted small">Streams skill match, SOC memory, policy checks, injection canary, context compaction, and tool calls live.</span></div>
+      const launcher = `<section class="card harness-hero">
+        <div class="hh-head">
+          <div class="hh-title">
+            <div class="hh-ico">${icon('cpu', 20)}</div>
+            <div><h2>Launch guarded SOC agent run</h2><p>Streams skill activation, SOC memory, policy checks, injection canary, and tool calls in real time.</p></div>
+          </div>
+          <div class="hh-shields">
+            <span class="hh-shield"><i></i>Skill Matcher</span>
+            <span class="hh-shield"><i></i>Policy Gate</span>
+            <span class="hh-shield"><i></i>Untrusted Fence</span>
+            <span class="hh-shield"><i></i>Injection Canary</span>
+            <span class="hh-shield"><i></i>Citation Verifier</span>
+          </div>
+        </div>
         <form data-form="harness-launch" class="harness-launch">
-          <div class="row" style="margin-bottom:10px">
+          <div class="hh-controls">
             <label class="fl" style="min-width:210px"><span>Agent profile</span><select name="agent_slug">${d.agents.map((a) => `<option value="${esc(a.slug)}">${esc(a.name)} (${esc(a.risk_policy)})</option>`).join('')}</select></label>
             <label class="fl" style="min-width:220px"><span>SOC skill</span><select name="skill_slug"><option value="">Auto-match from prompt</option>${d.skills.filter((s) => s.enabled).map((s) => `<option value="${esc(s.slug)}">${esc(s.name)}</option>`).join('')}</select></label>
-            <label class="check" style="margin-left:auto"><input type="checkbox" name="pause_on_proposal"> Pause at checkpoint on response proposal</label>
+            <label class="check" style="margin-left:auto;padding-bottom:6px"><input type="checkbox" name="pause_on_proposal"> Pause at checkpoint on response proposal</label>
           </div>
-          <div class="row"><input type="text" name="prompt" style="flex:1;min-width:260px" required placeholder="e.g. Hunt for SSH brute-force attempts and check if any attacker succeeded in the last 24 hours">
-            <button class="btn primary">${icon('play', 15)} Run live</button></div>
-          <div class="form-error" style="margin-top:6px"></div>
+          <div class="hh-prompt-bar">
+            ${icon('spark', 18)}
+            <input type="text" name="prompt" required placeholder="Describe a threat hunt, incident triage, or root-cause investigation…">
+            <button class="btn primary">${icon('play', 15)} Run live</button>
+          </div>
+          <div class="hh-presets">
+            <span class="hh-presets-lbl">Quick missions:</span>
+            ${MISSIONS.map(([label, prompt, skill]) => `<button type="button" class="hh-chip" data-action="harness-preset" data-prompt="${esc(prompt)}" data-skill="${esc(skill)}">${icon('radar', 13)} ${esc(label)}</button>`).join('')}
+          </div>
+          <div class="form-error" style="margin-top:8px"></div>
         </form>
-        <div id="harness-live" hidden style="margin-top:16px"></div></div>`;
-      const rows = d.runs.map((r) => `<tr class="clickable" data-href="#/harness/${esc(r.id)}">
+        <div id="harness-live" hidden style="margin-top:16px"></div>
+      </section>`;
+      const rows = d.runs.map((r) => `<tr class="clickable" data-href="#/harness/${esc(r.id)}" data-status="${esc(r.status)}" data-q="${esc(`${r.id} ${r.agent_slug} ${r.prompt} ${r.skill_slugs.join(' ')}`.toLowerCase())}">
         <td class="mono"><strong>${esc(r.id)}</strong></td>
         <td><span class="badge ${RUN_TONE[r.status] || ''}">${esc(r.status)}</span></td>
         <td>${esc(r.agent_slug)}</td>
@@ -2831,14 +2866,44 @@ Authorization: Bearer &lt;token&gt;
         <td class="num">${r.ms ? `${(r.ms / 1000).toFixed(1)}s` : '—'}</td>
         <td class="nowrap">${agoCell(r.started_at)}</td></tr>`).join('');
       body = launcher + (rows
-        ? `<div class="card"><div class="table-scroll"><table><tr><th>Run ID</th><th>Status</th><th>Agent</th><th>Prompt &amp; skills</th><th class="num">Tools</th><th class="num">Blocks</th><th class="num">Grounding</th><th class="num">Time</th><th>Started</th></tr>${rows}</table></div></div>`
-        : empty('No agent runs yet', 'Launch a run above or ask a question in the Enforcer console — every investigation is automatically traced here.', '', 'cpu'));
+        ? `<div class="card"><div class="hh-filter-bar"><div class="hh-filter-pills" id="hh-status-pills">
+            <button type="button" class="hh-fpill on" data-f="all">All (${d.runs.length})</button>
+            <button type="button" class="hh-fpill" data-f="completed">Completed</button>
+            <button type="button" class="hh-fpill" data-f="running">Running</button>
+            <button type="button" class="hh-fpill" data-f="waiting_approval">Waiting approval</button>
+            <button type="button" class="hh-fpill" data-f="failed">Failed</button>
+          </div><input type="search" id="hh-run-search" class="hh-search" placeholder="Filter runs by ID, prompt, or skill…"></div>
+          <div class="table-scroll"><table id="hh-runs-tbl"><tr><th>Run ID</th><th>Status</th><th>Agent</th><th>Prompt &amp; skills</th><th class="num">Tools</th><th class="num">Blocks</th><th class="num">Grounding</th><th class="num">Time</th><th>Started</th></tr>${rows}</table></div></div>`
+        : empty('No agent runs yet', 'Pick a Quick mission above or enter any SOC investigation prompt — every run is streamed and traced here.', '', 'cpu'));
+      mount = () => {
+        const tbl = $('#hh-runs-tbl');
+        const search = $('#hh-run-search');
+        const pills = $('#hh-status-pills');
+        if (!tbl || !search || !pills) return;
+        let statusF = 'all';
+        const apply = () => {
+          const q = search.value.trim().toLowerCase();
+          $$('tr[data-status]', tbl).forEach((tr) => {
+            const okS = statusF === 'all' || tr.dataset.status === statusF;
+            const okQ = !q || (tr.dataset.q || '').includes(q);
+            tr.hidden = !(okS && okQ);
+          });
+        };
+        search.addEventListener('input', apply);
+        pills.addEventListener('click', (e) => {
+          const btn = e.target.closest('.hh-fpill');
+          if (!btn) return;
+          statusF = btn.dataset.f;
+          $$('.hh-fpill', pills).forEach((b) => b.classList.toggle('on', b === btn));
+          apply();
+        });
+      };
     } else if (tab === 'pipelines') {
       const cards = (d.pipelines || []).map((p) => `<article class="card harness-card">
-        <header><div><h3>${esc(p.name)}</h3><small class="muted">${esc(p.description)}</small></div><span class="badge ok">${p.stages.length} stages</span></header>
-        <div class="dag-flow">${p.stages.map((s, idx) => `${idx ? '<span class="dag-arr">→</span>' : ''}<div class="dag-node ${s.parallel_group ? 'dag-par' : ''}"><b>${esc(s.name)}</b><small>${esc(s.agent_slug)}${s.parallel_group ? ` · parallel:${esc(s.parallel_group)}` : ''}</small></div>`).join('')}</div>
-        <form data-form="harness-pipeline" data-slug="${esc(p.slug)}" style="padding:14px 20px 18px;border-top:1px solid var(--line)">
-          <div class="row"><input type="text" name="prompt" style="flex:1;min-width:220px" required placeholder="Enter incident, host, or alert to run through this multi-agent DAG...">
+        <header><div class="hc-head-main"><div class="hc-ico">${icon('activity', 17)}</div><div><h3>${esc(p.name)}</h3><small class="muted">${esc(p.description)}</small></div></div><span class="badge ok">${p.stages.length} stages</span></header>
+        <div class="dag-flow">${p.stages.map((s, idx) => `${idx ? '<span class="dag-arr">→</span>' : ''}<div class="dag-node ${s.parallel_group ? 'dag-par' : ''}"><b>${idx + 1}. ${esc(s.name)}</b><small>${esc(s.agent_slug)}${s.parallel_group ? ` · parallel:${esc(s.parallel_group)}` : ''}</small></div>`).join('')}</div>
+        <form data-form="harness-pipeline" data-slug="${esc(p.slug)}" style="padding:14px 18px 16px;border-top:1px solid var(--line)">
+          <div class="row"><input type="text" name="prompt" style="flex:1;min-width:220px" required placeholder="Enter incident, host, or alert to run through this multi-agent DAG…">
             <button class="btn primary sm">${icon('play', 14)} Run DAG</button></div>
           <div class="form-error"></div>
         </form>
@@ -2847,7 +2912,7 @@ Authorization: Bearer &lt;token&gt;
         <div class="harness-grid">${cards}</div>`;
     } else if (tab === 'skills') {
       const cards = d.skills.map((s) => `<article class="card harness-card ${s.enabled ? '' : 'off'}">
-        <header><div><h3>${esc(s.name)}</h3><div class="row" style="gap:6px;margin-top:4px"><span class="badge info">${esc(s.category)}</span><span class="badge ${HARNESS_RISK_TONE[s.risk_level] || ''}">${esc(s.risk_level)}</span>${s.builtin ? '<span class="badge">built-in</span>' : '<span class="badge ok">custom</span>'}</div></div>
+        <header><div class="hc-head-main"><div class="hc-ico">${icon('spark', 16)}</div><div><h3>${esc(s.name)}</h3><div class="row" style="gap:6px;margin-top:4px"><span class="badge info">${esc(s.category)}</span><span class="badge ${HARNESS_RISK_TONE[s.risk_level] || ''}">${esc(s.risk_level)}</span>${s.builtin ? '<span class="badge">built-in</span>' : '<span class="badge ok">custom</span>'}</div></div></div>
           ${admin ? `<label class="switch" title="Enable or disable skill"><input type="checkbox" data-change="harness-skill-toggle" data-slug="${esc(s.slug)}" ${s.enabled ? 'checked' : ''}><span></span></label>` : ''}</header>
         <p class="muted">${esc(s.description)}</p>
         <div class="hc-meta"><div><span class="muted small">Triggers:</span> ${s.triggers.slice(0, 6).map((t) => `<span class="gf-tag">${esc(t)}</span>`).join('')}</div>
@@ -2880,7 +2945,7 @@ Authorization: Bearer &lt;token&gt;
         : empty('No SOC memories yet', 'Add known environment facts, proxy IPs, or recurring benign patterns above so agents remember them permanently.', '', 'database'));
     } else if (tab === 'triggers') {
       const cards = (d.triggers || []).map((t) => `<article class="card harness-card ${t.enabled ? '' : 'off'}">
-        <header><div><h3>${esc(t.name)}</h3><div class="row" style="gap:6px;margin-top:4px"><span class="badge ${t.kind === 'incident' ? 'high' : 'info'}">${t.kind === 'incident' ? `On incident sev ≥ ${t.condition.min_severity || 7}` : `Every ${t.condition.interval_minutes || 60} min`}</span><span class="badge">${esc(t.agent_slug)}</span></div></div>
+        <header><div class="hc-head-main"><div class="hc-ico">${icon('clock', 16)}</div><div><h3>${esc(t.name)}</h3><div class="row" style="gap:6px;margin-top:4px"><span class="badge ${t.kind === 'incident' ? 'high' : 'info'}">${t.kind === 'incident' ? `On incident sev ≥ ${t.condition.min_severity || 7}` : `Every ${t.condition.interval_minutes || 60} min`}</span><span class="badge">${esc(t.agent_slug)}</span></div></div></div>
           ${admin ? `<label class="switch" title="Enable autonomous trigger"><input type="checkbox" data-change="harness-trigger-toggle" data-id="${t.id}" ${t.enabled ? 'checked' : ''}><span></span></label>` : ''}</header>
         <p class="muted">${esc(t.prompt_template)}</p>
         <footer><span class="muted small">${t.run_count ? `${t.run_count} run(s) · last ${ago(t.last_run_at)}` : 'Never triggered'}</span><span class="spacer"></span>
@@ -2894,7 +2959,7 @@ Authorization: Bearer &lt;token&gt;
         ? `<div class="callout info" style="margin-bottom:16px"><b>Multi-Model Failover Active:</b> ${(d.providers || []).map((p) => `${esc(p.name)} (${esc(p.model)})`).join(' → ')}. If a primary provider fails or rate-limits, the harness automatically fails over to the next configured provider.</div>`
         : '';
       const cards = d.agents.map((a) => `<article class="card harness-card">
-        <header><div><h3>${esc(a.name)}</h3><div class="row" style="gap:6px;margin-top:4px"><span class="badge info">${esc(a.role)}</span><span class="badge ${HARNESS_RISK_TONE[a.risk_policy] || ''}">${esc(a.risk_policy)}</span>${a.model_override ? `<span class="badge mono">${esc(a.model_override)}</span>` : ''}</div></div>
+        <header><div class="hc-head-main"><div class="hc-ico">${icon('shield', 16)}</div><div><h3>${esc(a.name)}</h3><div class="row" style="gap:6px;margin-top:4px"><span class="badge info">${esc(a.role)}</span><span class="badge ${HARNESS_RISK_TONE[a.risk_policy] || ''}">${esc(a.risk_policy)}</span>${a.model_override ? `<span class="badge mono">${esc(a.model_override)}</span>` : ''}</div></div></div>
           ${admin ? `<button class="btn sm" data-action="harness-agent-edit" data-slug="${esc(a.slug)}">${icon('edit', 14)} Policy</button>` : ''}</header>
         <p class="muted">${esc(a.description)}</p>
         <div class="hc-budgets">
@@ -2934,7 +2999,7 @@ Authorization: Bearer &lt;token&gt;
           <div class="field"><label>Authorization header (optional)</label><input type="password" name="auth_header" placeholder="Bearer sk-..."></div>
         </div><div class="form-error"></div><button class="btn primary">${icon('plug', 15)} Connect &amp; discover tools</button></form></div>` : '';
       const list = d.mcp_servers.length ? `<div class="harness-grid">${d.mcp_servers.map((m) => `<article class="card harness-card">
-        <header><div><h3>${esc(m.name)}</h3><small class="mono muted">${esc(m.url)}</small></div>
+        <header><div class="hc-head-main"><div class="hc-ico">${icon('plug', 16)}</div><div><h3>${esc(m.name)}</h3><small class="mono muted">${esc(m.url)}</small></div></div>
           <span class="badge ${m.last_error ? 'critical' : 'ok'}">${m.last_error ? 'error' : `${m.tools.length} tools`}</span></header>
         ${m.last_error ? `<p class="danger-text small">${esc(m.last_error)}</p>` : `<div class="hc-meta">${m.tools.map((t) => `<span class="gf-tag" title="${esc(t.description)}">${esc(t.name)}</span>`).join('') || '<span class="muted small">No tools advertised</span>'}</div>`}
         <footer><span class="muted small">${m.last_checked ? `Checked ${ago(m.last_checked)}` : 'Never checked'}</span><span class="spacer"></span>
@@ -2943,8 +3008,9 @@ Authorization: Bearer &lt;token&gt;
       body = form + list;
     }
 
-    return page('AI SOC Harness', 'Durable agent runtime, skill playbooks, least-privilege policies, trace waterfall, replay evals, and MCP connectors.',
+    const html = page('AI SOC Harness', 'Durable agent runtime, skill playbooks, least-privilege policies, trace waterfall, replay evals, and MCP connectors.',
       `<a class="btn" href="#/console">${icon('chat', 15)} Enforcer console</a>`, kpis + tabs + body);
+    return mount ? { html, mount } : html;
   };
 
   views.dashboard = async () => {
@@ -4065,6 +4131,13 @@ Authorization: Bearer &lt;token&gt;
     },
     'panel-modal'(el) { openPanelModal(el.dataset.pid, el.dataset.tab || 'view'); },
     'panel-csv'(el) { exportPanelCsv(el.dataset.pid); },
+    'harness-preset'(el) {
+      const f = $('form[data-form="harness-launch"]');
+      if (!f) return;
+      if (f.prompt) f.prompt.value = el.dataset.prompt || '';
+      if (f.skill_slug && el.dataset.skill) f.skill_slug.value = el.dataset.skill;
+      f.prompt && f.prompt.focus();
+    },
     'harness-skill-new'() { openSkillModal(null); },
     'harness-skill-import'() { openSkillImportModal(); },
     async 'harness-skill-export'(el) {
