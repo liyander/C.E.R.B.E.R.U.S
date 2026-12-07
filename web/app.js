@@ -384,7 +384,12 @@
       ${state.apps.map((a) => item(a.id, a.name, a.connected ? a.about : 'Not connected yet', a.logo ? appLogo(a) : `<span class="dot ${a.connected ? 'on' : 'off'}"></span>`)).join('')}
       ${isAdmin() ? `<div class="menu-sep"></div><a class="menu-item" href="#/integrations">${icon('plus', 16)}<span>Connect an application</span></a>` : ''}`;
   }
-  const markNav = () => document.querySelectorAll('[data-nav]').forEach((a) => a.classList.toggle('active', a.dataset.nav === state.navKey));
+  const markNav = () => document.querySelectorAll('[data-nav]').forEach((link) => {
+    const active = link.dataset.nav === state.navKey;
+    link.classList.toggle('active', active);
+    if (active) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
+  });
   function renderNav() {
     if (!$('.shell')) return;
     $('.nav').innerHTML = navHtml();
@@ -620,7 +625,7 @@
         <div class="cmd-hero-top">
           <div class="cmd-hero-title">
             <h1>Security operations</h1>
-            <p>Live posture across incidents, telemetry, and connected detection engines.</p>
+            <p>Current incidents, monitored assets and decisions awaiting review.</p>
           </div>
           <div class="cmd-hero-pills">
             <a class="pill" href="${admin ? '#/providers' : '#/console'}">${ai}</a>
@@ -631,12 +636,12 @@
         </div>
         <div class="cmd-hero-bar">
           <form class="ask" data-form="ask">${icon('search', 18)}
-            <input type="text" name="q" placeholder="Ask CERBERUS — e.g. “Show all suspicious activity on sietlms in the last 24 hours”" autocomplete="off" aria-label="Ask CERBERUS"></form>
+            <input type="text" name="q" placeholder="Ask about an incident, asset or log entry" autocomplete="off" aria-label="Ask CERBERUS"></form>
           <button class="btn primary" data-action="ai-brief" data-kind="overview">${icon('spark', 15)} 24 h AI brief</button>
         </div>
       </section>
       <div id="ai-insight"></div>
-      <div class="stats">
+      <div class="stats overview-stats">
         <a class="card stat" href="#/assets"><div class="ico">${icon('server', 20)}</div><div><b>${o.assets}</b><span>Assets</span></div></a>
         <a class="card stat ${o.open_incidents ? 'attn' : ''}" href="#/incidents"><div class="ico">${icon('alert', 20)}</div><div><b>${o.open_incidents}</b><span>Open incidents</span></div></a>
         <a class="card stat ${o.critical ? 'alert' : ''}" href="#/incidents"><div class="ico">${icon('alert', 20)}</div><div><b>${o.critical}</b><span>Critical</span></div></a>
@@ -654,7 +659,7 @@
           <h3>Connect Grafana</h3><p>Receive alerts by webhook and let the analyst query Prometheus and Loki through Grafana.</p>
           <a class="btn" href="#/integrations">${o.grafana_configured ? 'Manage Grafana' : 'Set up Grafana'}</a></div>
         <div class="card tile"><div class="tile-art">${icon('check', 44)}</div>
-          <h3>Stay in control</h3><p>The AI investigates and proposes. Containment actions wait for your approval and are audited.</p>
+          <h3>Review proposed actions</h3><p>Inspect the evidence and approve or decline containment requests.</p>
           <a class="btn" href="#/approvals">Review approvals</a></div>
       </div>`}
       <div class="dash">
@@ -3458,10 +3463,10 @@ Authorization: Bearer &lt;token&gt;
     const d = await api('/dashboard');
     const t = d.threat;
     const counts = d.panels.reduce((a, p) => ({ ...a, [p.status]: (a[p.status] || 0) + 1 }), {});
-    return page('Dashboard', 'The vital signs of every connected application, and how threatened you are right now. Refreshes every minute.', '',
+    return page('Dashboard', 'Threat level and health of connected applications. Updated every minute.', '',
       `<section class="card threat-hero t-${esc(t.tone)}">
         <div class="threat-ring">${threatRing(t)}<div class="threat-label"><span class="muted small">Threat level</span><b style="color:${TONE_COLOR[t.tone]}">${esc(t.label)}</b></div></div>
-        <div class="threat-why"><h2>Why</h2>
+        <div class="threat-why"><h2>Contributing signals</h2>
           ${t.drivers.length ? `<ul>${t.drivers.map((x) => `<li><a href="${esc(x.href)}"><span class="drv-val" style="background:${TONE_COLOR[(x.value >= 85 ? 'critical' : x.value >= 70 ? 'high' : x.value >= 50 ? 'medium' : 'low')]}"></span>${esc(x.text)}</a></li>`).join('')}</ul>`
             : '<p class="muted">Nothing is raising the threat level right now.</p>'}
           <div class="threat-foot">
@@ -5551,52 +5556,35 @@ Authorization: Bearer &lt;token&gt;
     route({ soft: true });
   }, FIREWALL_REFRESH_MS);
 
-  const authArt = () => {
-    const node = (x, y, name) => `<g class="art-float"><circle class="sa" cx="${x}" cy="${y}" r="40" fill="none" stroke-width="2.5" stroke-dasharray="4 7"/><circle class="ai" cx="${x}" cy="${y}" r="30"/>
-      <g transform="translate(${x - 16} ${y - 16}) scale(1.34)" fill="none" stroke="#fff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="${ICONS[name]}"/></g></g>`;
-    const chip = (x, y, w, title, sub, mark) => `<g class="art-chip" transform="translate(${x} ${y})"><rect class="ap" width="${w}" height="52" rx="13"/><rect width="${w}" height="52" rx="13" fill="none" stroke="rgba(0,0,0,.12)"/>
-      ${mark}<text x="50" y="23" font-size="14" font-weight="700" class="ai">${title}</text><text x="50" y="39" font-size="11.5" class="am">${sub}</text></g>`;
-    return `<svg viewBox="0 0 560 640" preserveAspectRatio="xMidYMid slice" role="img" aria-label="A shield guarding a network">
-      <defs><pattern id="art-dots" width="7" height="7" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1.15" fill="#fff" opacity=".2"/></pattern></defs>
-      <rect class="ab" width="560" height="640"/>
-      <g class="sp art-spin" fill="none" stroke-linecap="round">
-        <circle cx="286" cy="326" r="306" stroke-width="36" stroke-dasharray="230 130 90 270 170 120"/>
-        <circle cx="286" cy="326" r="238" stroke-width="22" stroke-dasharray="130 210 250 96"/>
-        <circle cx="286" cy="326" r="176" stroke-width="13" stroke-dasharray="64 160 200 124"/></g>
-      <g class="ap"><path d="M22 596c14-44 70-58 104-34 24-34 86-32 106 8 44-10 78 24 64 58H30c-18 0-20-18-8-32z"/><path d="M392 66c16-32 62-36 84-10 32-10 62 16 52 42H400c-20 0-22-18-8-32z"/>
-        <circle cx="62" cy="262" r="20"/><circle cx="92" cy="276" r="13"/><circle cx="500" cy="318" r="16"/><circle cx="520" cy="338" r="10"/></g>
-      <g class="sl" fill="none" stroke-width="2.6" stroke-dasharray="3 8" stroke-linecap="round"><path d="M126 162L196 226M438 134L372 200M456 446L398 404"/></g>
-      <g class="sl" fill="none" stroke-width="3.2" stroke-linecap="round"><path d="M104 318q-12 24 0 48M86 308q-18 34 0 68"/></g>
-      <g transform="rotate(-7 280 330)">
-        <path class="ai" d="M280 118l146 50v146c0 104-72 170-146 212-74-42-146-108-146-212V168z"/>
-        <path fill="url(#art-dots)" d="M280 118l146 50v146c0 104-72 170-146 212z"/>
-        <path class="sa" fill="none" stroke-width="5" d="M280 152l114 39v123c0 82-55 138-114 174-59-36-114-92-114-174V191z"/>
-        <g class="sp" fill="none" stroke-width="6" stroke-linecap="round"><path d="M180 214v84"/><path d="M194 206v36"/><path d="M182 334c7 42 27 76 56 104"/></g>
-        <path class="sa" fill="none" stroke-width="5" stroke-dasharray="9 8" d="M190 287h180"/>
-        <path class="ap" transform="translate(196 244) scale(1.175)" d="M0 77H27.3L44.5 32 56.7 62 67 0H76L86.3 62 98.5 32 115.7 77H143V86H108.8L98.5 59 82.8 99.5 71.5 29 60.2 99.5 44.5 59 34.2 86H0Z"/>
-        <circle class="aa" cx="280" cy="402" r="16"/><path class="aa" d="M272 410h16l6 38h-28z"/></g>
-      <g class="sa" fill="none" stroke-width="4" stroke-linecap="round"><path d="M452 250v22M441 261h22M118 436v18M109 445h18M330 86v14M323 93h14"/></g>
-      ${node(104, 140, 'eye')}${node(460, 112, 'terminal')}${node(478, 462, 'check')}
-      ${chip(36, 506, 232, 'Threat contained', 'Brute force stopped at the gate', '<circle class="aa" cx="26" cy="26" r="13"/><path d="M20 26l4.500 4.500 8-9" fill="none" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>')}
-      ${chip(318, 556, 206, 'Three heads on watch', 'Logs · metrics · endpoints', '<circle class="ai" cx="26" cy="26" r="13"/><circle cx="26" cy="26" r="4.500" fill="#fff"/>')}
-    </svg>`;
-  };
-  const authPattern = `<svg class="auth-pattern" aria-hidden="true"><defs><pattern id="auth-traces" width="260" height="260" patternUnits="userSpaceOnUse" patternTransform="rotate(-12)">
-      <path d="M-10 56h74l26 26h66l22-22h92M40 270v-66l28-28v-52M176 -10v58l-26 26v64l34 34h86M-10 196h46l24 24" fill="none" stroke="#fff" stroke-opacity=".11" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"/>
-      <path d="M96 150l44-44h54l30 30v48l-34 34h-58z" fill="#000" fill-opacity=".09"/><path d="M-30 110l40-34 44 16 8 40-36 30-46-10z" fill="#fff" fill-opacity=".06"/>
-      <g fill="#fff" fill-opacity=".16"><circle cx="64" cy="56" r="9"/><circle cx="68" cy="124" r="9"/><circle cx="150" cy="138" r="9"/><circle cx="60" cy="220" r="9"/></g>
-    </pattern></defs><rect width="100%" height="100%" fill="url(#auth-traces)"/></svg>`;
+  // Draw stacked signal traces around the peaks of the CERBERUS mark.
+  function signalPlate() {
+    const traces = Array.from({ length: 46 }, (_, row) => {
+      const points = [];
+      for (let x = -10; x <= 650; x += 4) {
+        const center = 330 + 32 * Math.sin(row / 16);
+        const peak = (offset, width, height) => height * Math.exp(-(((x - center - offset) / width) ** 2));
+        const lift = peak(-102, 43, 69) + peak(0, 40, 162) + peak(94, 42, 94);
+        const y = 186 + row * 4.6 - lift * Math.sin(Math.PI * (row + 8) / 62);
+        points.push(`${x},${y.toFixed(1)}`);
+      }
+      return `<polyline points="${points.join(' ')}"/>`;
+    });
+    return `<svg viewBox="0 0 640 430" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.2">${traces.join('')}</svg>`;
+  }
 
   function authCard(title, text, inner, form = '') {
-    app.innerHTML = `<div class="auth">${authPattern}
+    app.innerHTML = `<main class="auth">
       <div class="auth-shell">
-        <div class="auth-side">
-          <div class="auth-lockup">${logo()}<h2>CERBERUS</h2></div>
-          <${form ? `form ${form}` : 'div'} class="card"><h1>${title}</h1><p>${text}</p>${inner}</${form ? 'form' : 'div'}>
-          <ul class="auth-points"><li>${icon('alert', 14)}Correlated incidents</li><li>${icon('spark', 14)}Evidence-backed AI</li><li>${icon('check', 14)}Human-approved response</li></ul>
+        <div class="auth-art">
+          <div class="auth-lockup">${logo()}<b>CERBERUS</b></div>
+          <div class="signal-plate" aria-hidden="true">${signalPlate()}</div>
+          <div class="auth-caption">Security<br>operations<span>.</span></div>
         </div>
-        <div class="auth-art" aria-hidden="true">${authArt()}</div>
-      </div></div>`;
+        <div class="auth-side">
+          <div class="auth-mobile-brand">${logo()} CERBERUS</div>
+          <${form ? `form ${form}` : 'div'} class="card"><h1>${title}</h1><p>${text}</p>${inner}</${form ? 'form' : 'div'}>
+        </div>
+      </div></main>`;
     const auth = $('.auth');
     auth.querySelectorAll('input[type=password]').forEach((input) => {
       const wrap = document.createElement('div');
@@ -5613,13 +5601,13 @@ Authorization: Bearer &lt;token&gt;
     <div class="field"><label for="a-conf">Repeat password</label><input id="a-conf" type="password" name="confirm" required autocomplete="new-password"></div>`;
 
   function authScreen(setup) {
-    authCard(setup ? 'Create the admin account' : 'Welcome back',
-      setup ? 'First run. This account manages users, integrations and AI access.' : 'Sign in to your security operations console.',
+    authCard(setup ? 'Create the admin account' : 'Sign in',
+      setup ? 'First run. This account manages users, integrations and AI access.' : 'Use your CERBERUS workspace account.',
       `<div class="field"><label for="a-user">${setup ? 'Username' : 'Username or email'}</label><input id="a-user" type="text" name="username" required ${setup ? 'minlength="3"' : 'placeholder="Enter your username or email"'} autocomplete="username"></div>
       ${setup ? '<div class="field"><label for="a-mail">Email address</label><input id="a-mail" type="text" name="email" autocomplete="email"><div class="hint">Optional now, but needed to receive reports and reset your own password.</div></div>' : ''}
       <div class="field"><label for="a-pass">Password</label><input id="a-pass" type="password" name="password" required ${setup ? 'minlength="10"' : ''} autocomplete="${setup ? 'new-password' : 'current-password'}">
         ${setup ? '<div class="hint">At least 10 characters.</div>' : ''}</div>
-      ${setup ? '' : '<div class="field"><label for="a-code">Authenticator code (if enabled)</label><input id="a-code" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6"></div>'}
+      ${setup ? '' : '<div class="field"><label for="a-code">Authenticator code (if enabled)</label><input id="a-code" type="text" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6"></div>'}
       ${setup ? '<div class="field"><label for="a-conf">Confirm password</label><input id="a-conf" type="password" name="confirm" required autocomplete="new-password"></div>' : ''}
       ${setup ? '' : '<div class="auth-links auth-row"><span>Accounts are created by your admin</span><a class="link" href="#/forgot">Forgot password?</a></div>'}
       <div class="form-error"></div>
