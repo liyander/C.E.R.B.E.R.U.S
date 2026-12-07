@@ -11,13 +11,18 @@ Single Python process, no Node, Docker or database server required. The web UI i
 
 ## Documentation Wiki
 
-Full guides, architecture diagrams, and API references live in **[`docs/wiki/`](docs/wiki/Home.md)**:
+Complete platform documentation, how-to guides, architecture diagrams, and API references live in the **[GitHub Wiki](https://github.com/liyander/C.E.R.B.E.R.U.S/wiki)** (mirrored locally in [`docs/wiki/`](docs/wiki/Home.md)):
 
-- [**Wiki Home**](docs/wiki/Home.md) — Platform overview, design principles, and quickstart.
-- [**AI SOC Agent Harness**](docs/wiki/AI-Harness.md) — Durable run ledger, SOC Skills (`SKILL.md`), policy guardrails, prompt-injection canary, Dry-Run shadow mode, MCP servers, Replay Evals, and A/B Model Arena.
-- [**AI SOC Council**](docs/wiki/AI-Council.md) — 6-seat multi-agent deliberation chamber (including Devil's Advocate FP Skeptic), Orchestrator allocation, multi-model/cross-provider routing with fallbacks, live Human Interjection, and Weighted Consensus Voting.
-- [**Swarm, Subagents & Agent-in-Loop**](docs/wiki/Swarm-Subagents-and-Loops.md) — Parallel fan-out Swarms, hierarchical Subagent delegation trees, and iterative Actor ↔ Critic verification loops.
-- [**SOC Operations & Integrations**](docs/wiki/SOC-Operations-and-Integrations.md) — Promote to Incident, Evidence Pack export, automatic IOC & MITRE ATT&CK maps, 1-click SOC Memory, Grafana/Wazuh/Snort/WAF, KEV/EPSS Patch Plan, and SSH approvals.
+- [**Wiki Home**](docs/wiki/Home.md) — Platform overview and full navigation map.
+- [**Getting Started & Installation**](docs/wiki/Getting-Started-and-Installation.md) — Windows/Linux install, background service, Demo Data, MFA, themes, and backups.
+- [**Dashboard, Monitoring & Telemetry**](docs/wiki/Dashboard-and-Monitoring.md) — Threat Level, Grafana dashboards, Loki Log Explorer, AI Watch, Attack Forecast, Events & Assets.
+- [**Investigation, Triage & Incident Workflow**](docs/wiki/Investigation-and-Incident-Workflow.md) — Enforcer Console, Priority Queue, AI Auto-Triage, Timeline, IP Lookup, Unusual SSH Logins, and Tag & Discuss.
+- [**Exposure, Patching & SSH Response**](docs/wiki/Exposure-Patching-and-SSH-Response.md) — Asset Risk, CISA KEV + EPSS, Patch Plan, Approval-Gated SSH Servers, Command Policy, Promote to Incident & Evidence Packs.
+- [**AI SOC Agent Harness**](docs/wiki/AI-Harness.md) — Durable runs, SOC Skills (`SKILL.md`), 5-layer guardrails, Dry-Run shadow mode, SOC Memory, MCP Servers, Replay Evals, and A/B Model Arena.
+- [**AI SOC Council**](docs/wiki/AI-Council.md) — 6-seat deliberation chamber (including Devil's Advocate FP Skeptic), Orchestrator allocation, multi-model routing + fallbacks, live Interjection, and Weighted Consensus Voting.
+- [**Swarm, Subagents & Agent-in-Loop**](docs/wiki/Swarm-Subagents-and-Loops.md) — Parallel Swarms, Subagent delegation trees, and iterative Actor ↔ Critic loops.
+- [**Integrations, Alerting & Admin**](docs/wiki/Integrations-Alerting-and-Admin.md) — AI Providers, Wazuh/Grafana/WAF/Snort/Webhook setup, Threat Alerts, Scheduled PDF Reports, Users/Roles, and Audit Log.
+- [**Security Model & Architecture**](docs/wiki/Security-Model-and-Architecture.md) — Single-process FastAPI + SQLite WAL architecture, Fernet encryption, and module map.
 - [**API & SSE Reference**](docs/wiki/API-Reference.md) — Complete REST and Server-Sent Events (SSE) endpoint documentation.
 
 ---

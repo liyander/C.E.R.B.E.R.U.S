@@ -1,0 +1,60 @@
+# Security Model & System Architecture
+
+![CERBERUS AI Harness Architecture](../images/architecture-harness.jpg)
+
+---
+
+## 1. System Architecture
+CERBERUS is engineered as a **zero-dependency, single-process Python application**:
+
+```text
+          ┌──────────── Telemetry & External Sources ────────────┐
+          │ Wazuh · Grafana (Prom/Loki) · open-appsec · Snort · MCP │
+          └──────────────────────────┬───────────────────────────┘
+                                     │ (read-only pulls / webhook intake)
+                           ┌─────────▼──────────┐
+                           │  FastAPI + Uvicorn │   SQLite WAL (data/cerberus.db)
+                           │  ────────────────  │   ├─ events, incidents, notes
+   Browser  ◄──HTTP/SSE──► │  SafeGZip + SSE    │◄─►├─ harness_runs, steps, skills, memory
+   (Vanilla SPA)           │  20s Background    │   ├─ council_members, sessions, messages
+                           │  Scheduler Loop    │   ├─ approvals, server_commands, audit
+                           │  Harness & Council │   └─ providers, integrations, users
+                           └─────────┬──────────┘
+                                     │ (admin-approved commands only)
+                           ┌─────────▼──────────┐
+                           │  Linux Servers SSH │
+                           └────────────────────┘
+```
+
+- **Background Scheduler (`watch._loop`)**: Ticks every 20 seconds to pull Wazuh alerts, run Snort/WAF detections, detect unusual SSH logins, compute attack forecasts, auto-triage new incidents, evaluate threat alerts, run scheduled AI Watch & Harness triggers, refresh KEV/EPSS/patch caches, and send scheduled PDF reports.
+- **Performance Optimizations**:
+  - `SafeGZipMiddleware` compresses JSON/JS/CSS payloads while bypassing `/stream` SSE endpoints so real-time streams flush unbuffered.
+  - SQLite runs in WAL mode with `synchronous=NORMAL`, `temp_store=MEMORY`, 16 MB page cache, and `busy_timeout=5000`.
+  - Versioned static assets use immutable `Cache-Control` headers, non-blocking fonts, and client-side overview caching.
+
+---
+
+## 2. Defense-in-Depth Security Model
+1. **Human-in-the-Loop Execution**: AI agents investigate and propose; **no firewall rule, host command, or account action ever runs automatically**.
+2. **5-Layer AI Guardrails**: Pre-Tool Policy Gate (least-privilege allowlists + risk tiers), Untrusted Data Fencing, Prompt-Injection Canary, Dry-Run Shadow Mode, and Citation Grounding Verification.
+3. **Strict SSH Command Policy**: Destructive commands, disabling security tools, modifying accounts/keys, clearing logs, and reverse shells are blocked outright. SSH host keys are pinned on first test.
+4. **Encrypted Secrets at Rest**: All API keys, integration passwords, SMTP credentials, and MFA secrets are encrypted with **Fernet** using `data/master.key` (or `CERBERUS_MASTER_KEY` env var). Passwords use **bcrypt**; sessions use signed HTTP-only cookies.
+5. **Complete Auditability**: Every AI tool call, guardrail block, prompt-injection alert, Council vote, incident promotion, approval, and SSH execution is permanently recorded in SQLite.
+
+---
+
+## 3. Backend Module Map (`backend/app/`)
+
+| Module | Responsibility |
+| :--- | :--- |
+| `main.py` | FastAPI app, `SafeGZipMiddleware`, all REST & SSE streaming endpoints |
+| `db.py` | SQLite WAL connection helper, PRAGMAs, schema initialization & migrations |
+| `harness.py` | AI SOC Agent Harness: durable runs/steps, skills, guardrails, Swarm, Subagents, Agent-in-Loop, MCP, Evals, Arena, IOCs, Dry-Run |
+| `council.py` | AI SOC Council: 6-seat deliberation, Orchestrator allocation, multi-model routing & fallbacks, live interjection, weighted voting, export |
+| `ai.py` / `tools.py` | LLM provider calls, bounded SOC data tools, usage tracking, briefings |
+| `wazuh.py` / `grafana.py` / `openappsec.py` / `snort.py` | Live telemetry clients & query builders |
+| `store.py` / `triage.py` / `incident_ops.py` / `timeline.py` | Event ingest, correlation, priority queue, AI auto-triage, notes, merge/split |
+| `dashboard.py` / `insights.py` / `predict.py` / `patches.py` / `intel.py` | Threat level, IP lookup, asset risk, KEV/EPSS, patch plan, attack forecast, GreyNoise/AbuseIPDB |
+| `response.py` / `remote.py` | Approval-gated response actions, playbooks, SSH execution & command policy |
+| `watch.py` / `alerting.py` / `reports.py` / `report_pdf.py` / `mailer.py` | Background scheduler, AI Watch, threshold alerts, PDF reports, email delivery |
+| `auth.py` / `accounts.py` / `mfa.py` / `secrets_store.py` / `redaction.py` / `backups.py` | Auth, RBAC, TOTP MFA, Fernet encryption, cloud prompt redaction, daily backups |
