@@ -350,6 +350,14 @@ def propose(conn, server_name: str, command: str, reason: str, actor: str, origi
     conn.execute("INSERT INTO notifications (title, body, level, audience, in_app, emailed, created_by, created_at) VALUES (?, ?, ?, 'admins', 1, 0, 'Server commands', ?)",
                  (f"Approve a command on {server['name']}?"[:120], f"`{command[:300]}`\n\nReason: {(reason or '')[:500]}\n\nOpen Approvals to decide.",
                   "warning" if verdict["risk"] != "read-only" else "info", now()))
+    if origin != "chat":
+        try:
+            from . import respond
+            respond.chat_pending(conn, "cmd", cur.lastrowid, f"Approve a command on {server['name']}?",
+                                 f"`{command[:300]}`\nRisk: {verdict['risk']}\nReason: {(reason or '')[:400]}\nRequested by {actor}",
+                                 8 if verdict["risk"] != "read-only" else 5)
+        except Exception:  # noqa: BLE001 - chat delivery never blocks a proposal
+            pass
     return {"id": cur.lastrowid, "server": server["name"], "command": command, "reason": reason, "risk": verdict["risk"], "risk_text": RISKS[verdict["risk"]],
             "expires_at": iso(expires)}
 
@@ -371,6 +379,12 @@ def decide(conn, command_id: int, decision: str, note: str, user: str) -> dict:
     conn.execute("UPDATE server_commands SET status = ?, decided_by = ?, decision_note = ?, decided_at = ? WHERE id = ? AND status = 'pending'",
                  (decision, user, (note or "")[:500], now(), command_id))
     audit(conn, user, f"server.command_{decision}", {"id": command_id, "server": row["server"], "command": row["command"][:500], "note": note})
+    if not str(user).startswith("ttl-policy"):
+        try:
+            from . import respond
+            respond.chat_decided("Command", command_id, decision, user, f"{row['server']}: {row['command'][:80]}")
+        except Exception:  # noqa: BLE001
+            pass
     if decision == "approved" and command_id not in _waiting:
         threading.Thread(target=execute, args=(command_id,), name=f"cerberus-cmd-{command_id}", daemon=True).start()
     return dict(conn.execute("SELECT * FROM server_commands WHERE id = ?", (command_id,)).fetchone())

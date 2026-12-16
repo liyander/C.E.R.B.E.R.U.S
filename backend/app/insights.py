@@ -164,6 +164,15 @@ def ip_profile(conn, q: dict) -> dict:
             problems.append(f"Reputation: {str(exc)[:80]}")
     rep_block = []
     rep_tile = None
+    try:
+        from . import threatintel
+        feed_hits = threatintel.ip_report(conn, ip)
+    except Exception:
+        feed_hits = []
+    if feed_hits:
+        rep_block.append(table(f"Threat-intel feeds · {len(feed_hits)} match(es)",
+                               (("source", "Feed", "text"), ("value", "Indicator", "mono"), ("confidence", "Confidence", "num"), ("tags", "Tags", "text"), ("notes", "Notes", "wrap")),
+                               feed_hits, note="Listed by subscribed threat-intelligence feeds (Response › Threat intel).", empty=""))
     if rep and rep.get("verdict"):
         v = rep["verdict"]
         gn, ab = rep.get("greynoise") or {}, rep.get("abuseipdb") or {}
@@ -175,7 +184,7 @@ def ip_profile(conn, q: dict) -> dict:
                      {"k": "Last reported", "v": ab.get("last_reported", "") or "—"}]
         if gn:
             rows += [{"k": "GreyNoise", "v": (gn.get("classification") or ("benign service (RIOT)" if gn.get("riot") else "internet scanner" if gn.get("noise") else "seen" if gn.get("seen") else "not seen")) + (f" — {gn['name']}" if gn.get("name") else "")}]
-        rep_block = [table(f"Reputation · {v['label']}", (("k", "Source", "text"), ("v", "Finding", "wrap")), rows,
+        rep_block += [table(f"Reputation · {v['label']}", (("k", "Source", "text"), ("v", "Finding", "wrap")), rows,
                            note=v["text"] + (" Cached." if rep.get("cached") else "") + ("  Could not reach: " + "; ".join(rep["errors"]) if rep.get("errors") else ""),
                            empty="No reputation data for this address.")]
     return {

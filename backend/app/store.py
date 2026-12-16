@@ -121,6 +121,12 @@ def ingest_event(conn, ev: dict) -> dict:
          text(ev.get("username"), 120), rule_id, title, text(ev.get("message"), 4000),
          json.dumps(evidence)[:4000], int(demo)),
     )
+    if not demo and source not in ("threatintel", "aegis", "sigma", "ueba"):
+        try:
+            from . import threatintel
+            threatintel.on_event(conn, {"source": source, "source_ip": source_ip, "title": title, "message": ev.get("message")}, asset_id, ts)
+        except Exception:
+            pass
     return {"event_id": cur.lastrowid, "incident_id": incident_id, "duplicate": False}
 
 

@@ -11,6 +11,7 @@ found. Monitoring keeps working when no model is connected.
 """
 import json
 import logging
+import os
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -384,8 +385,8 @@ def _tick() -> None:
 def _loop() -> None:
     while True:
         time.sleep(POLL_SECONDS)
-        from . import aegis, alerting, backups, dashboard, detections, harness, login_detection, patches, predict, reports, triage
-        for job in (backups.tick, wazuh.tick, detections.tick, login_detection.tick, predict.tick, triage.tick, alerting.tick, dashboard.tick, patches.tick, reports.tick, harness.tick_triggers, aegis.tick, _tick):
+        from . import aegis, alerting, backups, dashboard, detections, handover, harness, login_detection, patches, integrity, predict, reliability, reports, respond, sigma, threatintel, tickets, triage, ueba
+        for job in (backups.tick, wazuh.tick, detections.tick, login_detection.tick, predict.tick, triage.tick, alerting.tick, dashboard.tick, patches.tick, reports.tick, harness.tick_triggers, aegis.tick, reliability.tick, respond.tick, tickets.tick, sigma.tick, ueba.tick, threatintel.tick, integrity.tick, handover.tick, _tick):
             try:
                 job()
             except Exception:
@@ -395,6 +396,8 @@ def _loop() -> None:
 def start() -> None:
     """Start the background scheduler once per process."""
     global _started
+    if os.environ.get("CERBERUS_NO_SCHEDULER"):
+        return
     if not _started:
         _started = True
         threading.Thread(target=_loop, name="cerberus-watch", daemon=True).start()

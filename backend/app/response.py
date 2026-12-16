@@ -77,7 +77,8 @@ def available(conn, inc: dict) -> dict:
             "has_servers": bool(servers)}
 
 
-def run_action(conn, incident_id: int, action: str, server: str, actor: str) -> dict:
+def run_action(conn, incident_id: int, action: str, server: str, actor: str, ttl_hours: int | None = None,
+               on_expiry: str | None = None) -> dict:
     inc = store.get_incident(conn, incident_id)
     if not inc:
         raise ValueError("No such incident")
@@ -113,11 +114,17 @@ def run_action(conn, incident_id: int, action: str, server: str, actor: str) -> 
                             origin="plan", incident_id=incident_id, undo_command=undo, action=action)
     if "error" in result:
         raise ValueError(result["error"])
+    containment_id = None
+    if action == "block_ip":
+        from . import respond
+        containment_id = respond.track(conn, incident_id=incident_id, action=action, target=ip, server=result["server"],
+                                       command_id=result["id"], undo_command=undo, actor=actor, ttl_hours=ttl_hours, on_expiry=on_expiry)
     from . import triage
     triage._note(conn, incident_id, "action", actor,
                  f"Proposed **{spec['label']}** on {result['server']} (command #{result['id']}, awaiting approval):\n\n`{command}`")
     audit(conn, actor, "incident.action_proposed", {"incident_id": incident_id, "action": action, "command_id": result["id"]})
-    return {"recorded": True, "executable": True, "command_id": result["id"], "server": result["server"], "risk": result["risk"]}
+    return {"recorded": True, "executable": True, "command_id": result["id"], "server": result["server"], "risk": result["risk"],
+            "containment_id": containment_id}
 
 
 def incident_commands(conn, incident_id: int) -> list[dict]:
@@ -167,7 +174,13 @@ PLAYBOOKS = {
 }
 
 
-def playbook_for(inc: dict) -> dict:
+def playbook_for(inc: dict, conn=None) -> dict:
+    """Approved learned playbooks (from resolved incidents) win over the built-in ones."""
+    if conn is not None:
+        from . import respond
+        learned = respond.learned_for(conn, inc)
+        if learned:
+            return learned
     for key, pb in PLAYBOOKS.items():
         if key != "generic" and pb["match"](inc):
             return {"key": key, "name": pb["name"], "steps": pb["steps"]}

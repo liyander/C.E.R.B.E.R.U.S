@@ -9,12 +9,14 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
 from fastapi import Body, Depends, FastAPI, HTTPException, Request
+import httpx
+from starlette.concurrency import run_in_threadpool
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import accounts, aegis, ai, alerting, apps, auth, council, dashboard, demo, detections, grafana, harness, insights, intel, incident_ops, openappsec, patches, predict, remote, reports, response, soc_studio, timeline, triage, mailer, store, tools, watch, wazuh
+from . import jobs, handover, integrity, nlquery, reliability, respond, sigma, threatintel, tickets, ueba, accounts, aegis, ai, alerting, apps, auth, council, dashboard, demo, detections, grafana, harness, insights, intel, incident_ops, openappsec, patches, predict, remote, reports, response, soc_studio, timeline, triage, mailer, store, tools, watch, wazuh
 from .db import DATA_DIR, ROOT, audit, db, get_integration, get_setting, init_db, now, set_integration, set_setting
 from .secrets_store import decrypt, encrypt
 
@@ -29,6 +31,7 @@ async def lifespan(app: FastAPI):
     with db() as conn:
         if not get_setting(conn, "ingest_token"):
             set_setting(conn, "ingest_token", secrets.token_urlsafe(32))
+        reliability.recover_on_startup(conn)
     watch.start()
     yield
 
@@ -200,6 +203,10 @@ class GrafanaBody(BaseModel):
 class DecisionBody(BaseModel):
     decision: str = Field(pattern=r"^(approved|denied)$")
     note: str = Field(default="", max_length=1000)
+    execute: bool = True
+    server: str = Field(default="", max_length=80)
+    ttl_hours: int | None = Field(default=None, ge=0, le=2160)
+    on_expiry: str = Field(default="", pattern=r"^(|rollback|review|keep)$")
 
 
 class IncidentPatch(BaseModel):
@@ -254,16 +261,16 @@ def overview(user=User):
 
 @app.get("/api/v1/events")
 def list_events(q: str = "", source: str = "", min_severity: int = 1, asset_id: int | None = None,
-                start: str = "", end: str = "", limit: int = 200, user=User):
+                start: str = "", end: str = "", limit: int = 200, source_ip: str = "", asset: str = "", user=User):
     with db() as conn:
         return store.query_events(conn, q=q, source=source, min_severity=min_severity,
-                                  asset_id=asset_id, start=start, end=end, limit=limit)
+                                  asset_id=asset_id, start=start, end=end, limit=limit, source_ip=source_ip, asset=asset)
 
 
 @app.get("/api/v1/events/stats")
-def events_stats(hours: int = 24, q: str = "", source: str = "", min_severity: int = 1, user=User):
+def events_stats(hours: int = 24, q: str = "", source: str = "", min_severity: int = 1, source_ip: str = "", asset: str = "", user=User):
     with db() as conn:
-        return store.event_stats(conn, hours=hours, q=q, source=source, min_severity=min_severity)
+        return store.event_stats(conn, hours=hours, q=q, source=source, min_severity=min_severity, source_ip=source_ip, asset=asset)
 
 
 @app.get("/api/v1/logs")
@@ -913,15 +920,20 @@ def incident_response(incident_id: int, user=User):
         inc = store.get_incident(conn, incident_id)
         if not inc:
             raise HTTPException(404, "Incident not found")
-        return {"available": response.available(conn, inc), "playbook": response.playbook_for(inc),
-                "commands": response.incident_commands(conn, incident_id)}
+        return {"available": response.available(conn, inc), "playbook": response.playbook_for(inc, conn),
+                "commands": response.incident_commands(conn, incident_id),
+                "containments": [c for c in respond.list_containments(conn) if c["incident_id"] == incident_id],
+                "playbook_runs": respond.runs_for_incident(conn, incident_id),
+                "tickets": tickets.list_links(conn, incident_id), "ticket_providers": tickets.providers(conn)}
 
 
 @app.post("/api/v1/incidents/{incident_id}/respond")
 def incident_respond(incident_id: int, body: dict = Body(...), user=User):
     with db() as conn:
         try:
-            return response.run_action(conn, incident_id, str(body.get("action", "")), str(body.get("server", "")), user["username"])
+            ttl = body.get("ttl_hours")
+            return response.run_action(conn, incident_id, str(body.get("action", "")), str(body.get("server", "")), user["username"],
+                                       ttl_hours=None if ttl in (None, "") else int(ttl), on_expiry=str(body.get("on_expiry") or "") or None)
         except ValueError as exc:
             raise HTTPException(400, str(exc))
 
@@ -933,7 +945,7 @@ def incident_playbook_step(incident_id: int, body: dict = Body(...), user=User):
         inc = store.get_incident(conn, incident_id)
         if not inc:
             raise HTTPException(404, "Incident not found")
-        pb = response.playbook_for(inc)
+        pb = response.playbook_for(inc, conn)
         try:
             step = pb["steps"][int(body.get("index", -1))]
         except (ValueError, IndexError, TypeError):
@@ -1091,8 +1103,12 @@ def decide_approval(approval_id: int, body: DecisionBody, user=Admin):
         if not cur.rowcount:
             raise HTTPException(409, "This request is no longer pending (already decided or expired)")
         audit(conn, user["username"], f"approval.{body.decision}", {"approval_id": approval_id, "note": body.note})
-    return {"ok": True, "executed": False,
-            "note": "Decision recorded. No response executor is connected, so nothing was executed."}
+        row = conn.execute("SELECT action, target FROM approvals WHERE id = ?", (approval_id,)).fetchone()
+        respond.chat_decided("AI request", approval_id, body.decision, user["username"], f"{row['action']} {row['target']}")
+        if body.decision != "approved" or not body.execute:
+            return {"ok": True, "executed": False, "note": "Decision recorded."}
+        result = respond.execute_approval(conn, approval_id, user["username"], body.server, body.ttl_hours, body.on_expiry or None)
+    return {"ok": True, **result}
 
 
 
@@ -1606,19 +1622,15 @@ def harness_run_stream(body: dict = Body(...), user=User):
     dry_run = bool(body.get("dry_run", False))
 
     def gen():
-        try:
-            with db() as conn:
-                for ev in harness.execute_run_stream(
-                    conn, prompt=prompt, actor=user["username"], agent_slug=agent_slug,
-                    skill_slug=skill_slug, trigger_source="harness-live", tz_minutes=tz_offset,
-                    pause_on_proposal=pause_on_proposal, allow_subagents=allow_subagents, max_depth=max_depth,
-                    dry_run=dry_run,
-                ):
-                    yield f"data: {json.dumps(ev, default=str)}\n\n"
-        except Exception as exc:
-            yield f"data: {json.dumps({'type': 'error', 'error': str(exc)[:400]})}\n\n"
+        with db() as conn:
+            yield from harness.execute_run_stream(
+                conn, prompt=prompt, actor=user["username"], agent_slug=agent_slug,
+                skill_slug=skill_slug, trigger_source="harness-live", tz_minutes=tz_offset,
+                pause_on_proposal=pause_on_proposal, allow_subagents=allow_subagents, max_depth=max_depth,
+                dry_run=dry_run,
+            )
 
-    return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    return _job_stream("run", user, gen)
 
 
 @app.post("/api/v1/harness/swarm/stream")
@@ -1633,17 +1645,13 @@ def harness_swarm_stream(body: dict = Body(...), user=User):
     tz_offset = int(body.get("tz_offset") or 0)
 
     def gen():
-        try:
-            with db() as conn:
-                for ev in harness.execute_swarm_stream(
-                    conn, prompt=prompt, actor=user["username"], worker_count=worker_count,
-                    shards=shards, worker_agents=worker_agents, allow_subagents=allow_subagents, tz_minutes=tz_offset,
-                ):
-                    yield f"data: {json.dumps(ev, default=str)}\n\n"
-        except Exception as exc:
-            yield f"data: {json.dumps({'type': 'error', 'error': str(exc)[:400]})}\n\n"
+        with db() as conn:
+            yield from harness.execute_swarm_stream(
+                conn, prompt=prompt, actor=user["username"], worker_count=worker_count,
+                shards=shards, worker_agents=worker_agents, allow_subagents=allow_subagents, tz_minutes=tz_offset,
+            )
 
-    return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    return _job_stream("swarm", user, gen)
 
 
 @app.post("/api/v1/harness/loop/stream")
@@ -1659,18 +1667,14 @@ def harness_loop_stream(body: dict = Body(...), user=User):
     tz_offset = int(body.get("tz_offset") or 0)
 
     def gen():
-        try:
-            with db() as conn:
-                for ev in harness.execute_loop_stream(
-                    conn, prompt=prompt, actor=user["username"], actor_slug=actor_slug,
-                    critic_slug=critic_slug, max_iterations=max_iterations, min_score=min_score,
-                    allow_subagents=allow_subagents, tz_minutes=tz_offset,
-                ):
-                    yield f"data: {json.dumps(ev, default=str)}\n\n"
-        except Exception as exc:
-            yield f"data: {json.dumps({'type': 'error', 'error': str(exc)[:400]})}\n\n"
+        with db() as conn:
+            yield from harness.execute_loop_stream(
+                conn, prompt=prompt, actor=user["username"], actor_slug=actor_slug,
+                critic_slug=critic_slug, max_iterations=max_iterations, min_score=min_score,
+                allow_subagents=allow_subagents, tz_minutes=tz_offset,
+            )
 
-    return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    return _job_stream("loop", user, gen)
 
 
 @app.post("/api/v1/harness/runs/{run_id}/resume")
@@ -1809,6 +1813,381 @@ def harness_pipeline_run(slug: str, body: dict = Body(...), user=User):
         raise HTTPException(UPSTREAM_FAILED, str(exc)) from exc
 
 
+def _job_stream(kind: str, user: dict, factory, label: str = "") -> StreamingResponse:
+    """Run long AI work as a background job and stream its events (with keep-alive pings)."""
+    job = jobs.start(kind, user["username"], factory, label)
+    return StreamingResponse(jobs.sse(job), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.get("/api/v1/jobs")
+def jobs_list(user=User):
+    return {"jobs": jobs.active(user)}
+
+
+@app.get("/api/v1/jobs/{job_id}")
+def job_poll(job_id: str, after: int = -1, user=User):
+    job = jobs.get(job_id)
+    if not jobs.visible(job, user):
+        raise HTTPException(404, "Job not found or expired")
+    events = job.since(after)
+    return {"job": job.public(), "events": events, "done": job.done and (not events or events[-1].get("type") == "job_end")}
+
+
+@app.get("/api/v1/jobs/{job_id}/stream")
+def job_reattach(job_id: str, after: int = -1, user=User):
+    job = jobs.get(job_id)
+    if not jobs.visible(job, user):
+        raise HTTPException(404, "Job not found or expired")
+    return StreamingResponse(jobs.sse(job, after), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.post("/api/v1/harness/pipelines/{slug}/run/stream")
+def harness_pipeline_run_stream(slug: str, body: dict = Body(...), user=User):
+    prompt = store.text(body.get("prompt"), 4000)
+    if not prompt:
+        raise HTTPException(422, "Prompt is required")
+    tz_offset = int(body.get("tz_offset") or 0)
+
+    def gen():
+        yield {"type": "phase", "label": f"Running DAG pipeline {slug}…"}
+        with db() as conn:
+            run = harness.execute_pipeline(conn, slug, prompt, user["username"], tz_offset)
+        yield {"type": "final", "run": run, "run_id": run.get("id") if isinstance(run, dict) else ""}
+
+    return _job_stream("pipeline", user, gen, slug)
+
+
+@app.post("/api/v1/harness/runs/{run_id}/resume/stream")
+def harness_run_resume_stream(run_id: str, body: dict = Body(default={}), user=User):
+    with db() as conn:
+        run = harness.get_run(conn, run_id)
+    if not run:
+        raise HTTPException(404, "Run not found")
+    if run["id"] in jobs.running_refs():
+        raise HTTPException(409, "This run is already in progress")
+    guidance = str(body.get("guidance") or "")[:2000]
+
+    def gen():
+        with db() as conn:
+            yield from harness.execute_run_stream(
+                conn, prompt=run["prompt"], actor=user["username"], agent_slug=run["agent_slug"], trigger_source="resume",
+                resume_from=run, guidance=guidance or "Resumed by analyst; verify current status and conclude.",
+            )
+
+    return _job_stream("resume", user, gen, run_id)
+
+
+@app.post("/api/v1/harness/evals/{scenario_id}/run/stream")
+def harness_eval_run_stream(scenario_id: int, user=User):
+    def gen():
+        with db() as conn:
+            yield {"type": "final", "result": harness.run_eval(conn, scenario_id, user["username"])}
+
+    return _job_stream("eval", user, gen, f"scenario {scenario_id}")
+
+
+# ── Response loop: containment, learned playbooks, approval chains, ticketing ──
+
+@app.get("/api/v1/response")
+def response_index(user=User):
+    with db() as conn:
+        out = respond.summary(conn)
+        out["tickets"] = tickets.list_links(conn)
+        out["ticketing"] = tickets.public_config(conn) if user["role"] == "admin" else {"providers": tickets.providers(conn)}
+        out["servers"] = [s["name"] for s in remote.public_view(conn)["servers"] if s["enabled"]]
+        return out
+
+
+@app.put("/api/v1/response/config")
+def response_config_save(body: dict = Body(...), user=Admin):
+    with db() as conn:
+        return respond.save_config(conn, body, user["username"])
+
+
+@app.post("/api/v1/response/containments/{cid}/undo")
+def response_undo(cid: int, user=Admin):
+    try:
+        with db() as conn:
+            return respond.undo_now(conn, cid, user["username"])
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@app.post("/api/v1/response/containments/{cid}/extend")
+def response_extend(cid: int, body: dict = Body(...), user=Admin):
+    try:
+        with db() as conn:
+            return respond.extend(conn, cid, int(body.get("hours") or 0), user["username"])
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@app.put("/api/v1/response/playbooks/{pid}")
+def response_playbook_save(pid: int, body: dict = Body(...), user=Admin):
+    try:
+        with db() as conn:
+            return respond.save_playbook(conn, pid, body, user["username"])
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+@app.delete("/api/v1/response/playbooks/{pid}")
+def response_playbook_delete(pid: int, user=Admin):
+    with db() as conn:
+        if not respond.delete_playbook(conn, pid, user["username"]):
+            raise HTTPException(404, "Playbook not found")
+    return {"ok": True}
+
+
+@app.post("/api/v1/response/playbooks/learn/{incident_id}")
+def response_playbook_learn(incident_id: int, user=Admin):
+    with db() as conn:
+        res = respond.learn_from_incident(conn, incident_id, user["username"])
+    if not res:
+        raise HTTPException(422, "Nothing to learn: no completed response steps were recorded on this incident")
+    return res
+
+
+@app.post("/api/v1/incidents/{incident_id}/playbook/run")
+def incident_playbook_run(incident_id: int, body: dict = Body(default={}), user=User):
+    try:
+        with db() as conn:
+            return respond.start_run(conn, incident_id, str(body.get("server") or ""), user["username"])
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@app.post("/api/v1/response/playbook-runs/{run_id}/cancel")
+def playbook_run_cancel(run_id: int, user=User):
+    with db() as conn:
+        respond.cancel_run(conn, run_id, user["username"])
+    return {"ok": True}
+
+
+@app.put("/api/v1/tickets/config")
+def tickets_config_save(body: dict = Body(...), user=Admin):
+    with db() as conn:
+        return tickets.save_config(conn, body, user["username"])
+
+
+@app.post("/api/v1/incidents/{incident_id}/ticket")
+def incident_ticket_create(incident_id: int, body: dict = Body(...), user=User):
+    try:
+        with db() as conn:
+            return tickets.create(conn, incident_id, str(body.get("provider") or ""), user["username"])
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(UPSTREAM_FAILED, f"Ticketing system error: {exc}") from exc
+
+
+@app.post("/api/v1/tickets/sync")
+def tickets_sync_now(user=User):
+    with db() as conn:
+        return tickets.sync(conn)
+
+
+@app.post("/api/v1/tickets/webhook")
+async def tickets_webhook(request: Request, token: str = ""):
+    try:
+        payload = await request.json()
+    except ValueError:
+        raise HTTPException(400, "JSON body required")
+
+    def work():
+        with db() as conn:
+            return tickets.webhook(conn, token, payload if isinstance(payload, dict) else {})
+    try:
+        return await run_in_threadpool(work)
+    except PermissionError:
+        raise HTTPException(403, "Bad webhook token")
+
+
+# ── Detection-as-code (Sigma / YARA-lite), behaviour baselines, threat-intel feeds ──
+
+@app.get("/api/v1/detect")
+def detect_index(user=User):
+    with db() as conn:
+        return {"rules": sigma.list_rules(conn), "ueba": ueba.summary(conn), "intel": threatintel.summary(conn)}
+
+
+@app.post("/api/v1/detect/rules/import")
+def detect_import(body: dict = Body(...), user=Admin):
+    text = str(body.get("text") or "")
+    try:
+        if not text.strip() and body.get("url"):
+            text = sigma.fetch_url(str(body["url"]))
+        if not text.strip():
+            raise sigma.SigmaError("Paste a Sigma YAML rule (or several), a YARA rule, or give a URL")
+        with db() as conn:
+            return {"imported": sigma.import_rules(conn, text[:400000], user["username"], bool(body.get("enable", True)))}
+    except sigma.SigmaError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(UPSTREAM_FAILED, f"Could not fetch the rule: {exc}") from exc
+
+
+@app.post("/api/v1/detect/rules/backtest")
+def detect_backtest(body: dict = Body(...), user=User):
+    try:
+        with db() as conn:
+            fmt = "yara" if str(body.get("text") or "").lstrip().startswith("rule ") else "sigma"
+            return sigma.backtest(conn, str(body.get("text") or ""), fmt, body.get("field_map") or {})
+    except sigma.SigmaError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.put("/api/v1/detect/rules/{rule_id}")
+def detect_rule_update(rule_id: int, body: dict = Body(...), user=Admin):
+    with db() as conn:
+        if "enabled" in body:
+            conn.execute("UPDATE detection_rules SET enabled = ? WHERE id = ?", (1 if body["enabled"] else 0, rule_id))
+            audit(conn, user["username"], "detection.toggle", {"id": rule_id, "enabled": bool(body["enabled"])})
+        if "field_map" in body:
+            try:
+                return sigma.set_field_map(conn, rule_id, body["field_map"] or {}, user["username"])
+            except sigma.SigmaError as exc:
+                raise HTTPException(422, str(exc)) from exc
+    return {"ok": True}
+
+
+@app.post("/api/v1/detect/rules/{rule_id}/adapt")
+def detect_rule_adapt(rule_id: int, user=Admin):
+    try:
+        with db() as conn:
+            return sigma.ai_adapt(conn, rule_id, user["username"])
+    except sigma.SigmaError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except ai.AIError as exc:
+        raise HTTPException(UPSTREAM_FAILED, str(exc)) from exc
+
+
+@app.delete("/api/v1/detect/rules/{rule_id}")
+def detect_rule_delete(rule_id: int, user=Admin):
+    with db() as conn:
+        conn.execute("DELETE FROM detection_rules WHERE id = ?", (rule_id,))
+        audit(conn, user["username"], "detection.delete", {"id": rule_id})
+    return {"ok": True}
+
+
+@app.post("/api/v1/detect/run")
+def detect_run_now(user=User):
+    with db() as conn:
+        return {"sigma": sigma.run_rules(conn), "ueba": ueba.analyse(conn)}
+
+
+@app.put("/api/v1/ueba/config")
+def ueba_config_save(body: dict = Body(...), user=Admin):
+    with db() as conn:
+        return ueba.save_config(conn, body)
+
+
+@app.get("/api/v1/ueba/profile/{username}")
+def ueba_profile(username: str, user=User):
+    with db() as conn:
+        return ueba.profile(conn, store.text(username, 120))
+
+
+@app.post("/api/v1/intel/feeds")
+def intel_feed_save(body: dict = Body(...), user=Admin):
+    try:
+        with db() as conn:
+            return threatintel.save_feed(conn, body, user["username"])
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.put("/api/v1/intel/feeds/{fid}")
+def intel_feed_toggle(fid: int, body: dict = Body(...), user=Admin):
+    with db() as conn:
+        threatintel.toggle_feed(conn, fid, bool(body.get("enabled")), user["username"])
+    return {"ok": True}
+
+
+@app.delete("/api/v1/intel/feeds/{fid}")
+def intel_feed_delete(fid: int, user=Admin):
+    with db() as conn:
+        if not threatintel.delete_feed(conn, fid, user["username"]):
+            raise HTTPException(404, "Feed not found or built-in (built-in feeds can only be turned off)")
+    return {"ok": True}
+
+
+@app.post("/api/v1/intel/feeds/{fid}/sync")
+def intel_feed_sync(fid: int, user=Admin):
+    def work():
+        with db() as conn:
+            return threatintel.sync_feed(conn, fid, user["username"])
+    return _job_stream("intel-sync", user, lambda: iter([{"type": "final", "result": work()}]), f"feed {fid}")
+
+
+@app.get("/api/v1/intel/ip/{ip}")
+def intel_ip(ip: str, user=User):
+    with db() as conn:
+        return {"ip": ip, "matches": threatintel.ip_report(conn, store.text(ip, 64))}
+
+
+# ── Analyst experience: plain-English queries, shift handover, on-call ──
+
+@app.post("/api/v1/events/translate")
+def events_translate(body: dict = Body(...), user=User):
+    try:
+        with db() as conn:
+            return nlquery.translate(conn, str(body.get("question") or ""), user["username"], bool(body.get("use_ai", True)))
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.get("/api/v1/handover")
+def handover_get(hours: int = 0, user=User):
+    with db() as conn:
+        cfg = handover.config(conn)
+        return {"config": cfg, **handover.build(conn, store.clamp(hours or cfg["window_hours"], 1, 72, 12))}
+
+
+@app.post("/api/v1/handover/narrate/stream")
+def handover_narrate(body: dict = Body(default={}), user=User):
+    hours = store.clamp(body.get("hours"), 1, 72, 12)
+
+    def gen():
+        with db() as conn:
+            data = handover.build(conn, hours)
+            yield {"type": "final", "text": handover.narrate(conn, data, user["username"])}
+
+    return _job_stream("handover", user, gen)
+
+
+@app.post("/api/v1/handover/post")
+def handover_post(body: dict = Body(default={}), user=User):
+    with db() as conn:
+        return handover.post(conn, store.clamp(body.get("hours"), 1, 72, 12), user["username"], bool(body.get("ai", False)))
+
+
+@app.put("/api/v1/handover/config")
+def handover_config_save(body: dict = Body(...), user=Admin):
+    with db() as conn:
+        return handover.save_config(conn, body)
+
+
+@app.get("/api/v1/oncall")
+def oncall_view(user=User):
+    with db() as conn:
+        store.expire_approvals(conn)
+        remote.expire(conn)
+        approvals = [dict(r) for r in conn.execute(
+            "SELECT p.*, i.title AS incident_title, i.severity AS incident_severity FROM approvals p LEFT JOIN incidents i ON i.id = p.incident_id "
+            "WHERE p.status = 'pending' ORDER BY p.id DESC LIMIT 50").fetchall()]
+        commands = remote.history(conn, 50, "pending") if user["role"] == "admin" else []
+        incidents = [dict(r) for r in conn.execute(
+            "SELECT id, title, severity, status, source_ip, last_seen, assignee, ai_verdict, ai_reason, due_at FROM incidents "
+            "WHERE status IN ('open','investigating') AND severity >= 7 AND demo = 0 ORDER BY severity DESC, last_seen DESC LIMIT 25").fetchall()]
+        contain = [c for c in respond.list_containments(conn, include_ended=False)]
+        servers = [s["name"] for s in remote.public_view(conn)["servers"] if s["enabled"] and s["allow_changes"]]
+        return {"approvals": approvals, "commands": commands, "incidents": incidents, "containments": contain,
+                "servers": servers, "response": respond.config(conn), "is_admin": user["role"] == "admin"}
+
+
 # ── AI SOC Council ──
 
 @app.get("/api/v1/council")
@@ -1853,29 +2232,25 @@ def council_session_stream(body: dict = Body(...), user=User):
     tz_offset = int(body.get("tz_offset") or 0)
 
     def gen():
-        try:
-            with db() as conn:
-                for ev in council.run_council_stream(
-                    conn,
-                    task=task,
-                    actor=user["username"],
-                    mode=mode,
-                    routing_mode=routing_mode,
-                    member_slugs=member_slugs,
-                    enable_swarm=enable_swarm,
-                    swarm_workers=swarm_workers,
-                    allow_subagents=allow_subagents,
-                    enable_loop=enable_loop,
-                    max_loop_rounds=max_loop_rounds,
-                    enable_voting=enable_voting,
-                    dry_run=dry_run,
-                    tz_minutes=tz_offset,
-                ):
-                    yield f"data: {json.dumps(ev, default=str)}\n\n"
-        except Exception as exc:
-            yield f"data: {json.dumps({'type': 'error', 'error': str(exc)[:400]})}\n\n"
+        with db() as conn:
+            yield from council.run_council_stream(
+                conn,
+                task=task,
+                actor=user["username"],
+                mode=mode,
+                routing_mode=routing_mode,
+                member_slugs=member_slugs,
+                enable_swarm=enable_swarm,
+                swarm_workers=swarm_workers,
+                allow_subagents=allow_subagents,
+                enable_loop=enable_loop,
+                max_loop_rounds=max_loop_rounds,
+                enable_voting=enable_voting,
+                dry_run=dry_run,
+                tz_minutes=tz_offset,
+            )
 
-    return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    return _job_stream("council", user, gen)
 
 
 @app.post("/api/v1/council/sessions/{session_id}/execute/stream")
@@ -1884,20 +2259,16 @@ def council_session_execute_stream(session_id: str, body: dict = Body(default={}
     tz_offset = int(body.get("tz_offset") or 0)
 
     def gen():
-        try:
-            with db() as conn:
-                for ev in council.execute_saved_plan_stream(
-                    conn,
-                    session_id,
-                    actor=user["username"],
-                    plan_override=plan_override,
-                    tz_minutes=tz_offset,
-                ):
-                    yield f"data: {json.dumps(ev, default=str)}\n\n"
-        except Exception as exc:
-            yield f"data: {json.dumps({'type': 'error', 'error': str(exc)[:400]})}\n\n"
+        with db() as conn:
+            yield from council.execute_saved_plan_stream(
+                conn,
+                session_id,
+                actor=user["username"],
+                plan_override=plan_override,
+                tz_minutes=tz_offset,
+            )
 
-    return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+    return _job_stream("saved_plan", user, gen)
 
 
 @app.post("/api/v1/council/sessions/{session_id}/interject")
@@ -2187,6 +2558,32 @@ def aegis_redteam_promote(redteam_id: int, user=Admin):
             return {"created": aegis.promote_misses(conn, redteam_id, user["username"])}
     except ValueError as exc:
         raise HTTPException(404, str(exc)) from exc
+
+
+@app.get("/api/v1/aegis/integrity")
+def aegis_integrity(user=User):
+    with db() as conn:
+        return {"pins": integrity.list_pins(conn), "audit_chain": integrity.verify_audit_chain(conn, raise_finding=False)}
+
+
+@app.post("/api/v1/aegis/integrity/verify")
+def aegis_integrity_verify(user=Admin):
+    with db() as conn:
+        return integrity.verify_all(conn)
+
+
+@app.post("/api/v1/aegis/integrity/approve")
+def aegis_integrity_approve(body: dict = Body(...), user=Admin):
+    with db() as conn:
+        if not integrity.approve(conn, str(body.get("kind") or ""), str(body.get("ref") or ""), user["username"]):
+            raise HTTPException(404, "Item not found")
+    return {"ok": True}
+
+
+@app.get("/api/v1/audit/verify")
+def audit_verify(user=Admin):
+    with db() as conn:
+        return integrity.verify_audit_chain(conn)
 
 
 app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")

@@ -24,6 +24,20 @@ if ! git diff --quiet "$before" "$after" -- backend/requirements.txt || [ ! -f .
     touch .venv/.installed
 fi
 
+# Pre-deploy gate: check the new code against a copy of the live database before restarting.
+# Set CERBERUS_EVAL_LLM=1 to also run the AI security eval scenarios (uses the configured AI provider).
+# Set SKIP_SELFCHECK=1 only in an emergency.
+if [ "${SKIP_SELFCHECK:-0}" != "1" ]; then
+    echo "Running pre-deploy self-check..."
+    llm_flag=""
+    [ "${CERBERUS_EVAL_LLM:-0}" = "1" ] && llm_flag="--llm"
+    if ! (cd backend && ../.venv/bin/python -m app.selfcheck --data ../data $llm_flag); then
+        echo "Self-check FAILED. Rolling back to $(git rev-parse --short "$before"); the running service was not touched." >&2
+        git reset --keep "$before"
+        exit 1
+    fi
+fi
+
 sudo systemctl restart cerberus
 for _ in $(seq 1 20); do
     if curl -fs -o /dev/null http://127.0.0.1:1818/api/v1/auth/state; then

@@ -269,10 +269,20 @@ def init_db() -> None:
         conn.executescript(soc_studio.SCHEMA)
         from . import aegis
         conn.executescript(aegis.SCHEMA)
+        from . import respond, sigma, threatintel, tickets, ueba
+        conn.executescript(respond.SCHEMA)
+        tickets.migrate(conn)
+        sigma.migrate(conn)
+        conn.executescript(ueba.SCHEMA)
+        threatintel.migrate(conn)
+        from . import integrity
+        conn.executescript(integrity.SCHEMA)
+        integrity.migrate_audit(conn)
         _migrate(conn)
         harness.seed_defaults(conn)
         council.seed_defaults(conn)
         aegis.seed(conn)
+        integrity.seed(conn)
         from . import secrets_store
         secrets_store.migrate(conn, DATA_DIR)
 
@@ -370,7 +380,6 @@ def set_integration(conn, key: str, config: dict) -> None:
 
 
 def audit(conn, actor: str, action: str, detail: dict | None = None) -> None:
-    conn.execute(
-        "INSERT INTO audit_logs (ts, actor, action, detail) VALUES (?, ?, ?, ?)",
-        (now(), actor, action, json.dumps(detail or {}, default=str)[:4000]),
-    )
+    """Append to the audit log. Each row is HMAC-chained to the previous one (see integrity.py)."""
+    from . import integrity
+    integrity.append(conn, now(), str(actor), str(action), json.dumps(detail or {}, default=str)[:4000])

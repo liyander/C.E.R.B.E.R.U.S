@@ -660,7 +660,10 @@ def save_skill(conn, data: dict, actor: str) -> dict:
             (slug, name, category, description, json.dumps(triggers), json.dumps(tool_list), risk_level, instructions, enabled, now()),
         )
     audit(conn, actor, "harness.skill.save", {"slug": slug, "enabled": bool(enabled)})
-    return _decode_skill(conn.execute("SELECT * FROM harness_skills WHERE slug = ?", (slug,)).fetchone())
+    saved = _decode_skill(conn.execute("SELECT * FROM harness_skills WHERE slug = ?", (slug,)).fetchone())
+    from . import integrity
+    pin = integrity.check_skill(conn, saved, actor, via="save")
+    return {**saved, "aegis_status": pin["status"], "aegis_score": pin["score"]}
 
 
 def delete_skill(conn, slug: str, actor: str) -> bool:
@@ -674,7 +677,9 @@ def delete_skill(conn, slug: str, actor: str) -> bool:
 
 def match_skills(conn, prompt: str, explicit_slug: str = "", limit: int = 3) -> list[dict]:
     """Match enabled SOC skills by explicit slug or trigger keywords in the prompt."""
-    skills = list_skills(conn, enabled_only=True)
+    from . import integrity
+    blocked = integrity.blocked_refs(conn, "skill")
+    skills = [s for s in list_skills(conn, enabled_only=True) if s["slug"] not in blocked]
     matched = []
     if explicit_slug:
         hit = next((s for s in skills if s["slug"] == explicit_slug), None)
@@ -928,16 +933,23 @@ def probe_mcp_server(conn, server_id: int) -> dict:
                           for t in raw_tools if isinstance(t, dict) and t.get("name")][:40]
     except Exception as exc:
         err = str(exc)[:240]
+    if discovered:
+        from . import integrity
+        discovered = integrity.check_mcp_tools(conn, server_id, row["name"], discovered)
     conn.execute("UPDATE harness_mcp_servers SET tools_cache_json=?, last_checked=?, last_error=? WHERE id=?",
                  (json.dumps(discovered), now(), err, server_id))
     return next(s for s in list_mcp_servers(conn) if s["id"] == server_id)
 
 
 def mcp_tool_specs(conn) -> list[dict]:
+    from . import integrity
     specs = []
-    for row in conn.execute("SELECT name, tools_cache_json FROM harness_mcp_servers WHERE enabled = 1").fetchall():
+    blocked = integrity.blocked_refs(conn, "mcp_tool")
+    for row in conn.execute("SELECT id, name, tools_cache_json FROM harness_mcp_servers WHERE enabled = 1").fetchall():
         prefix = re.sub(r"[^a-z0-9_]+", "_", row["name"].lower()).strip("_") or "mcp"
         for t in json.loads(row["tools_cache_json"] or "[]"):
+            if f"{row['id']}:{t.get('name')}" in blocked:
+                continue  # AEGIS: poisoned or changed tool definitions are never offered to agents
             specs.append({
                 "type": "function",
                 "function": {
@@ -962,6 +974,10 @@ def call_mcp_tool(conn, full_name: str, args: dict) -> str:
             break
     if not server:
         return json.dumps({"error": f"MCP server '{prefix}' is not enabled"})
+    from . import integrity
+    allowed, why = integrity.mcp_tool_allowed(conn, server["id"], tool_name)
+    if not allowed:
+        return json.dumps({"error": why})
     headers = {"Content-Type": "application/json"}
     if server["auth_header"]:
         headers["Authorization"] = server["auth_header"]
@@ -1149,7 +1165,10 @@ def save_memory(conn, data: dict, actor: str) -> dict:
                            (scope, key, category, content, actor, enabled, now()))
         mid = cur.lastrowid
     audit(conn, actor, "harness.memory.save", {"id": mid, "scope": scope, "category": category})
-    return next(m for m in list_memories(conn) if m["id"] == int(mid))
+    saved = next(m for m in list_memories(conn) if m["id"] == int(mid))
+    from . import integrity
+    pin = integrity.check_memory(conn, saved, actor, via="save")
+    return {**saved, "aegis_status": pin["status"], "aegis_score": pin["score"]}
 
 
 def delete_memory(conn, memory_id: int, actor: str) -> bool:
@@ -1162,7 +1181,9 @@ def delete_memory(conn, memory_id: int, actor: str) -> bool:
 
 def relevant_memories(conn, prompt: str, limit: int = 12) -> list[dict]:
     low = str(prompt or "").lower()
-    mems = list_memories(conn, enabled_only=True)
+    from . import integrity
+    blocked = integrity.blocked_refs(conn, "memory")
+    mems = [m for m in list_memories(conn, enabled_only=True) if str(m["id"]) not in blocked]
     picked = [m for m in mems if m["scope"] == "global" or (m["key"] and m["key"].lower() in low)]
     return picked[:limit]
 
@@ -1218,6 +1239,25 @@ def import_skill_md(conn, raw_md: str, actor: str) -> dict:
 
 # ── Live Streaming, Resumable Checkpoints & Core Execution Engine ──
 
+def _checkpoint_blob(messages, evidence_corpus, tool_calls, policy_blocks, seq, asked, tainted, taint_reason,
+                     limit: int = 60000) -> str:
+    """Serialise run state for resume, shrinking tool outputs until it fits (never truncate JSON mid-way)."""
+    msgs = [dict(m) for m in messages]
+    ev = list(evidence_corpus[-20:])
+    cap = 6000
+    while True:
+        blob = json.dumps({"messages": msgs, "evidence_corpus": ev, "tool_calls": tool_calls, "policy_blocks": policy_blocks,
+                           "seq": seq, "asked": [list(x) for x in asked], "tainted": tainted, "taint_reason": taint_reason},
+                          default=str)
+        if len(blob) <= limit or cap < 200:
+            return blob
+        cap //= 2
+        for m in msgs:
+            if m.get("role") in ("tool", "system") and isinstance(m.get("content"), str) and len(m["content"]) > cap:
+                m["content"] = m["content"][:cap] + " …[trimmed for checkpoint]"
+        ev = [str(x)[:cap] for x in ev]
+
+
 def execute_run_stream(conn, *, prompt: str, actor: str, agent_slug: str = "orchestrator", skill_slug: str = "",
                        trigger_source: str = "harness", tz_minutes: int = 0, parent_run_id: str = "",
                        fixtures: dict | None = None, depth: int = 0, resume_from: dict | None = None,
@@ -1260,10 +1300,15 @@ def execute_run_stream(conn, *, prompt: str, actor: str, agent_slug: str = "orch
                 tool_specs.append(known_by_name[fname])
 
     started = time.monotonic()
+    ck = {}
     if resume_from:
+        try:
+            ck = json.loads(resume_from.get("checkpoint_json") or "{}")
+        except ValueError:
+            ck = {}
+    if resume_from and ck.get("messages"):
         run_id = resume_from["id"]
-        ck = json.loads(resume_from.get("checkpoint_json") or "{}")
-        messages = ck.get("messages") or [{"role": "user", "content": resume_from["prompt"]}]
+        messages = ck["messages"]
         evidence_corpus = ck.get("evidence_corpus") or [resume_from["prompt"]]
         tool_calls = int(ck.get("tool_calls") or resume_from.get("tool_calls") or 0)
         policy_blocks = int(ck.get("policy_blocks") or resume_from.get("policy_blocks") or 0)
@@ -1275,12 +1320,20 @@ def execute_run_stream(conn, *, prompt: str, actor: str, agent_slug: str = "orch
         if guidance:
             messages.append({"role": "user", "content": f"HUMAN OPERATOR GUIDANCE / APPROVAL UPDATE: {guidance}"})
     else:
+        if resume_from:
+            # No usable checkpoint (e.g. interrupted before its first tool round): restart in place.
+            prompt = resume_from["prompt"]
         skills = match_skills(conn, prompt, explicit_slug=skill_slug)
         memories = relevant_memories(conn, prompt)
-        run_id = start_run(conn, agent_slug=agent["slug"], skill_slugs=[s["slug"] for s in skills],
-                           actor=actor, trigger_source=trigger_source, prompt=prompt,
-                           model=active_model, parent_run_id=parent_run_id)
-        seq, tool_calls, policy_blocks = 0, 0, 0
+        if resume_from:
+            run_id = resume_from["id"]
+            conn.execute("UPDATE harness_runs SET status = 'running', error = '', finished_at = '' WHERE id = ?", (run_id,))
+        else:
+            run_id = start_run(conn, agent_slug=agent["slug"], skill_slugs=[s["slug"] for s in skills],
+                               actor=actor, trigger_source=trigger_source, prompt=prompt,
+                               model=active_model, parent_run_id=parent_run_id)
+        seq = int(resume_from.get("total_steps") or 0) if resume_from else 0
+        tool_calls, policy_blocks = 0, 0
         asked = set()
         local = (datetime.now(timezone.utc) + timedelta(minutes=tz_minutes)).strftime("%a %d %b %Y, %H:%M")
         system = ai.SYSTEM_PROMPT.format(now=now(), local=local, tz=grafana.tz_label(tz_minutes),
@@ -1291,11 +1344,13 @@ def execute_run_stream(conn, *, prompt: str, actor: str, agent_slug: str = "orch
             system += "\n\nACTIVE SOC SKILLS:\n" + "\n\n".join(s["instructions"] for s in skills if s.get("instructions"))
         if memories:
             system += "\n\nPERSISTENT SOC MEMORY (verified institutional facts):\n" + "\n".join(
-                f"- [{m['category']}{' / ' + m['key'] if m['key'] else ''}] {m['content']}" for m in memories)
+                f"- [{m['category']}{' / ' + m['key'] if m['key'] else ''} · written by {m.get('created_by') or 'unknown'}] {m['content']}" for m in memories)
         if aeg_on:
             system += aegis.canary_clause(run_id)
         messages = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
         evidence_corpus = [prompt]
+        if resume_from and guidance:
+            messages.append({"role": "user", "content": f"HUMAN OPERATOR GUIDANCE / APPROVAL UPDATE: {guidance}"})
 
     yield {"type": "run_start", "run_id": run_id, "agent": agent["slug"], "model": active_model}
 
@@ -1338,6 +1393,12 @@ def execute_run_stream(conn, *, prompt: str, actor: str, agent_slug: str = "orch
                            policy_blocks=policy_blocks, ms=int((time.monotonic() - started) * 1000))
                 yield {"type": "final", "run": get_run(conn, run_id)}
                 return
+
+            # Durable progress checkpoint: an interrupted run (restart, crash) resumes from here.
+            if tool_calls:
+                conn.execute("UPDATE harness_runs SET checkpoint_json=?, total_steps=?, tool_calls=?, policy_blocks=? WHERE id=? AND status='running'",
+                             (_checkpoint_blob(messages, evidence_corpus, tool_calls, policy_blocks, seq, asked, tainted, taint_reason),
+                              seq, tool_calls, policy_blocks, run_id))
 
             # Drain any live analyst mid-flight guidance
             queued_notes = _GUIDANCE_QUEUE.pop(run_id, [])
@@ -1480,11 +1541,9 @@ def execute_run_stream(conn, *, prompt: str, actor: str, agent_slug: str = "orch
 
                 # Resumable Approval Checkpoint if a response proposal was queued
                 if pause_on_proposal and name == "propose_response_action" and not is_err:
-                    ck = {"messages": messages, "evidence_corpus": evidence_corpus[-20:], "tool_calls": tool_calls,
-                          "policy_blocks": policy_blocks, "seq": seq, "asked": [list(x) for x in asked],
-                          "tainted": tainted, "taint_reason": taint_reason}
                     conn.execute("UPDATE harness_runs SET status='waiting_approval', checkpoint_json=?, total_steps=?, tool_calls=?, policy_blocks=? WHERE id=?",
-                                 (json.dumps(ck, default=str)[:40000], seq, tool_calls, policy_blocks, run_id))
+                                 (_checkpoint_blob(messages, evidence_corpus, tool_calls, policy_blocks, seq, asked, tainted, taint_reason),
+                                  seq, tool_calls, policy_blocks, run_id))
                     yield emit_step("checkpoint", "waiting_approval", "waiting", args, {"note": "Paused pending human approval. Click Resume after deciding."})
                     yield {"type": "final", "run": get_run(conn, run_id)}
                     return

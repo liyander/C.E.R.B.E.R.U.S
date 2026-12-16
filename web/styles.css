@@ -1967,3 +1967,62 @@ button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent-de
   .threat-ring { justify-content: flex-start; border-right: 0; border-bottom: 1px solid var(--line); padding: 16px; }
   .threat-why { padding: 16px; }
 }
+
+/* ── Response loop, detection, integrity, handover, on-call ── */
+.callout.warn { border-color: var(--warn-line); border-left-color: var(--warn); background: var(--warn-soft); }
+.form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 14px; }
+.form-grid h3 { margin: 8px 0 0; font-size: 13px; }
+.form-grid .span2 { grid-column: 1 / -1; }
+tr.muted-row td { opacity: .62; }
+tr.row-alert td { background: color-mix(in srgb, var(--bad) 7%, transparent); }
+.ioc-chip.warn { border-color: var(--warn-line); background: var(--warn-soft); color: var(--warn); }
+.step-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.step-chip { font-size: 11.5px; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface-2); white-space: nowrap; }
+.step-chip.s-done { border-color: var(--ok); color: var(--ok); }
+.step-chip.s-waiting { border-color: var(--warn); color: var(--warn); font-weight: 700; }
+.step-chip.s-denied, .step-chip.s-failed { border-color: var(--bad); color: var(--bad); }
+.pb-list { margin: 10px 0; padding-left: 20px; font-size: 13.5px; }
+.pb-list li { margin-bottom: 5px; }
+.pb-list code { font-size: 12px; background: var(--surface-2); padding: 1px 5px; border-radius: 4px; }
+.hour-bars { display: grid; grid-template-columns: repeat(24, 1fr); gap: 3px; height: 120px; align-items: end; margin-top: 10px; }
+.hour-bars > div { display: flex; flex-direction: column; justify-content: flex-end; height: 100%; text-align: center; }
+.hour-bars i { display: block; background: var(--accent); border-radius: 3px 3px 0 0; min-height: 2px; }
+.hour-bars small { font-size: 10px; color: var(--muted); height: 14px; }
+.chain-card h2 { display: flex; align-items: center; gap: 8px; }
+.chain-card.ok { border-left: 3px solid var(--ok); }
+.chain-card.ok h2 { color: var(--ok); }
+.chain-card.bad { border-left: 3px solid var(--bad); }
+.chain-card.bad h2 { color: var(--bad); }
+.nl-card { margin-bottom: 18px; }
+.nl-card .nl-ico { color: var(--accent); display: inline-flex; }
+.nl-preview { display: flex; gap: 14px; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
+.nl-preview > div:first-child { flex: 1; min-width: 240px; }
+.nl-desc { font-size: 16px; font-weight: 600; margin-top: 2px; }
+.handover-doc h1 { font-size: 20px; }
+.handover-doc h2 { font-size: 16px; margin-top: 18px; }
+.ai-narr { margin-bottom: 18px; border-left: 3px solid var(--accent); }
+.modal.wide form { width: min(720px, 92vw); }
+.modal .fl { margin-bottom: 8px; }
+.modal .fl select, .modal .fl input, .modal .fl textarea { width: 100%; }
+
+/* On-call: built for a phone in one hand */
+.oncall { max-width: 760px; margin: 0 auto; }
+.oc-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; margin-bottom: 8px; }
+.oc-head h1 { margin: 0; }
+.oc-sec { margin-top: 18px; }
+.oc-sec h2 { font-size: 15px; display: flex; align-items: center; gap: 8px; margin: 0 0 8px; }
+.oc-card { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 14px; margin-bottom: 10px; }
+.oc-card h3 { margin: 6px 0 4px; font-size: 16px; word-break: break-word; }
+.oc-card p { margin: 6px 0; }
+.oc-card pre { white-space: pre-wrap; word-break: break-all; margin: 8px 0; }
+.oc-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.oc-top .muted { margin-left: auto; }
+.oc-actions { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+.oc-actions .btn { min-height: 44px; flex: 1 1 120px; justify-content: center; font-size: 15px; }
+.oc-focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+@media (max-width: 640px) {
+  .form-grid { grid-template-columns: 1fr; }
+  .oncall { padding: 10px 4px; }
+  .oc-actions .btn { flex-basis: 100%; }
+  .nl-preview .row { width: 100%; }
+}

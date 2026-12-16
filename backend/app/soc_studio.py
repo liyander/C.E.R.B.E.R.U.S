@@ -599,19 +599,31 @@ def save_chatops(conn, data: dict) -> dict:
     return next(x for x in list_chatops(conn) if x["id"] == cur.lastrowid)
 
 
-def send_chatops_notification(conn, *, event_type: str, title: str, body: str, severity: int = 7, webhook_id: int | None = None) -> dict:
+def send_chatops_notification(conn, *, event_type: str, title: str, body: str, severity: int = 7, webhook_id: int | None = None,
+                              links: list | None = None) -> dict:
     hooks = [h for h in list_chatops(conn) if h["enabled"] and (webhook_id is None or h["id"] == webhook_id)]
     sent, errors = 0, []
     for h in hooks:
         if webhook_id is None and event_type not in (h.get("events") or []):
             continue
+        links = [(str(a), str(b)) for a, b in (links or []) if b][:4]
         if h["kind"] == "discord":
             color = 0xEF4444 if severity >= 8 else (0xF59E0B if severity >= 6 else 0x10B981)
-            payload = {"embeds": [{"title": f"CERBERUS · {title}", "description": body[:1800], "color": color}]}
+            desc = body[:1700] + ("\n\n" + " · ".join(f"[{a}]({b})" for a, b in links) if links else "")
+            payload = {"embeds": [{"title": f"CERBERUS · {title}", "description": desc, "color": color}]}
         elif h["kind"] == "teams":
             payload = {"@type": "MessageCard", "summary": title, "themeColor": "EF4444" if severity >= 8 else "10B981", "title": f"CERBERUS · {title}", "text": body[:1800]}
+            if links:
+                payload["potentialAction"] = [{"@type": "OpenUri", "name": a, "targets": [{"os": "default", "uri": b}]} for a, b in links]
+        elif h["kind"] == "slack":
+            payload = {"text": f"CERBERUS · {title}", "blocks": [{"type": "section", "text": {"type": "mrkdwn", "text": f"*CERBERUS · {title}*\n{body[:2800]}"}}]}
+            if links:
+                payload["blocks"].append({"type": "actions", "elements": [
+                    {"type": "button", "text": {"type": "plain_text", "text": a[:70]}, "url": b, **({"style": "primary"} if i == 0 else {})}
+                    for i, (a, b) in enumerate(links)]})
         else:
-            payload = {"text": f"*CERBERUS · {title}*\n{body[:1800]}"}
+            payload = {"text": f"*CERBERUS · {title}*\n{body[:1800]}", "title": title, "body": body[:4000], "severity": severity,
+                       "event": event_type, "links": [{"label": a, "url": b} for a, b in links]}
         try:
             with httpx.Client(timeout=8.0) as client:
                 r = client.post(h["url"], json=payload)

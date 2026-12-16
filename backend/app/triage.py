@@ -276,6 +276,9 @@ def set_status(conn, incident_id: int, status: str, reason: str, actor: str) -> 
                  (status, resolved, (reason or "")[:500], ack, incident_id))
     _note(conn, incident_id, "status", actor, f"Status → **{status.replace('_', ' ')}**" + (f": {reason}" if reason else ""))
     audit(conn, actor, "incident.status", {"incident_id": incident_id, "status": status, "reason": reason})
+    if status == "resolved" and row["status"] != "resolved":
+        from . import respond
+        respond.on_incident_closed(incident_id, status, actor)
     return {"status": status}
 
 

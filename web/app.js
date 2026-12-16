@@ -128,6 +128,62 @@
     return data;
   }
 
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  // Long AI work runs as a server-side job. Stream its events; if the connection drops (proxy timeout,
+  // network blip, laptop sleep) the job keeps running, so re-attach by polling and continue where we left off.
+  async function jobStream(url, body, onEvent) {
+    let jobId = '';
+    let seq = -1;
+    let ended = false;
+    let handlerErr = null;
+    const feed = (ev) => {
+      if (typeof ev._seq === 'number') { if (ev._seq <= seq) return; seq = ev._seq; }
+      if (ev.type === 'job') { jobId = ev.job_id; return; }
+      if (ev.type === 'job_end') { ended = true; return; }
+      try { onEvent(ev); } catch (e) { handlerErr = e; throw e; }
+    };
+    try {
+      const resp = await fetch(`/api/v1${url}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'same-origin', body: JSON.stringify(body || {}) });
+      if (!resp.ok) {
+        let data = null;
+        try { data = await resp.json(); } catch {}
+        throw new Error(errorDetail(data, resp.status));
+      }
+      const reader = resp.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      while (!ended) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const parts = buf.split('\n\n');
+        buf = parts.pop() || '';
+        for (const chunk of parts) {
+          const line = chunk.split('\n').find((l) => l.startsWith('data:'));
+          if (line) feed(JSON.parse(line.slice(5).trim()));
+        }
+      }
+    } catch (err) {
+      if (handlerErr || !jobId) throw err;
+    }
+    let fails = 0;
+    let told = false;
+    while (!ended && jobId) {
+      if (!told) { told = true; toast('Connection dropped. The run continues on the server; reconnecting…'); }
+      try {
+        const r = await api(`/jobs/${encodeURIComponent(jobId)}?after=${seq}`);
+        fails = 0;
+        r.events.forEach(feed);
+        if (r.done) ended = true;
+      } catch (err) {
+        if (handlerErr) throw err;
+        if (++fails > 40) throw new Error('Lost contact with the server. The run may still finish; check the run list.');
+      }
+      if (!ended) await sleep(1500);
+    }
+    return jobId;
+  }
+
   let toastTimer;
   function toast(message, bad = false) {
     const el = $('#toast');
@@ -395,8 +451,8 @@
 
   const NAV = [
     ['', [['dashboard', 'Dashboard', 'grid'], ['overview', 'Overview', 'home']]],
-    ['Investigate', [['console', 'Enforcer console', 'chat'], ['harness', 'AI Harness', 'cpu'], ['council', 'AI Council', 'users'], ['aegis', 'AI Defense', 'shield'], ['detections', 'Detection & MITRE', 'radar'], ['timeline', 'Timeline', 'clock'], ['incidents', 'Incidents', 'alert'], ['queue', 'Queue', 'inbox'], ['events', 'Events', 'list'], ['ip', 'IP lookup', 'globe'], ['approvals', 'Approvals', 'check']]],
-    ['Monitor', [['watch', 'AI watch', 'eye'], ['threat-map', 'Attack Graph & Map', 'globe'], ['forecast', 'Attack forecast', 'radar'], ['logs', 'Logs', 'terminal'], ['infrastructure', 'Infrastructure', 'activity'], ['assets', 'Assets', 'server'],
+    ['Investigate', [['console', 'Enforcer console', 'chat'], ['harness', 'AI Harness', 'cpu'], ['council', 'AI Council', 'users'], ['aegis', 'AI Defense', 'shield'], ['detections', 'Detection & MITRE', 'radar'], ['timeline', 'Timeline', 'clock'], ['incidents', 'Incidents', 'alert'], ['queue', 'Queue', 'inbox'], ['events', 'Events', 'list'], ['ip', 'IP lookup', 'globe'], ['approvals', 'Approvals', 'check'], ['response', 'Response', 'shield'], ['oncall', 'On-call', 'bell']]],
+    ['Monitor', [['watch', 'AI watch', 'eye'], ['handover', 'Shift handover', 'inbox'], ['threat-map', 'Attack Graph & Map', 'globe'], ['forecast', 'Attack forecast', 'radar'], ['logs', 'Logs', 'terminal'], ['infrastructure', 'Infrastructure', 'activity'], ['assets', 'Assets', 'server'],
       ['risk', 'Asset risk', 'shield'], ['vulns', 'Vulnerability priority', 'layers'], ['patches', 'Patch plan', 'tool'], ['compliance', 'Compliance & Ops', 'gauge']]],
     ['Administer', [['users', 'Users', 'users', true], ['announcements', 'Announcements', 'megaphone', true],
       ['providers', 'AI providers', 'spark', true], ['ai-usage', 'AI usage', 'gauge', true], ['integrations', 'Integrations', 'plug', true], ['servers', 'Servers', 'terminal', true], ['threat-alerts', 'Threat alerts', 'bell', true],
@@ -1119,7 +1175,7 @@
     const disabled = needsServer && !a.servers.length;
     return `<div class="act-row"><div class="act-text"><b>${esc(a.label || a.text)}</b>${a.about ? `<small>${esc(a.about)}</small>` : ''}
         ${disabled ? '<small class="act-warn">No server is registered that can do this. Add one under Servers.</small>' : ''}</div>
-      <div class="act-do">${needsServer ? serverSelect(a) : ''}
+      <div class="act-do">${needsServer ? serverSelect(a) : ''}${a.action === 'block_ip' && !disabled ? ttlSelect() : ''}
         <button class="btn sm ${a.executable === false ? '' : 'primary'}" ${dataAct} data-id="${id}" ${disabled ? 'disabled' : ''}>${a.executable === false ? 'Record' : a.risk === 'read-only' ? 'Run (read-only)' : 'Propose'}</button></div></div>`;
   }
 
@@ -1156,8 +1212,29 @@
         const a = { ...st, _i: idx, servers: st.action ? (av.actions.find((x) => x.action === st.action) || {}).servers || [] : rsp.available_read_servers || av.actions.flatMap((x) => x.servers || []).filter((s, k, arr) => arr.findIndex((y) => y.name === s.name) === k) };
         return `<li class="pb-step">${actionRow({ text: st.text, needs_server: true, servers: a.servers, risk: st.risk, _i: idx }, i.id, 'playbook')}</li>`;
       }).join('');
-      responseCard += `<div class="card card-pad"><div class="section-head"><h2>Playbook</h2><span class="badge">${esc(pb.name)}</span></div>
-        <ol class="playbook" style="margin-top:12px">${steps}</ol></div>`;
+      const admin = isAdmin();
+      const conts = (rsp.containments || []);
+      if (conts.length) {
+        responseCard += `<div class="card"><div class="card-pad" style="padding-bottom:8px"><div class="section-head" style="margin:0"><h2>Containment</h2><a class="link small" href="#/response">All</a></div></div>
+          <div class="table-scroll"><table><tr><th>#</th><th>Action</th><th>Status</th><th>Time limit</th><th></th></tr>${conts.map((c) => containmentRow(c, admin, true)).join('')}</table></div></div>`;
+      }
+      const runnable = pb.steps.some((st) => st.action || st.command);
+      const readServers = rsp.available_read_servers || av.actions.flatMap((x) => x.servers || []).filter((s, k, arr) => arr.findIndex((y) => y.name === s.name) === k);
+      const runs = (rsp.playbook_runs || []);
+      responseCard += `<div class="card card-pad"><div class="section-head"><h2>Playbook</h2><span class="row" style="gap:6px">${pb.learned ? `<span class="badge ok" title="Learned from your own resolved incidents">${icon('layers', 12)} learned</span>` : ''}<span class="badge">${esc(pb.name)}</span></span></div>
+        <ol class="playbook" style="margin-top:12px">${steps}</ol>
+        ${runnable && av.enabled && readServers.length ? `<div class="pb-run-box row" style="margin-top:10px;gap:8px">${serverSelect({ servers: readServers })}<button class="btn sm" data-action="pb-run" data-id="${i.id}">${icon('play', 13)} Run whole playbook (approval chain)</button></div>` : ''}
+        ${runs.length ? `<div class="table-scroll" style="margin-top:10px"><table><tr><th>#</th><th>Chain</th><th>Status</th><th>Steps</th><th></th></tr>${runs.map((r) => runRow(r, true)).join('')}</table></div>` : ''}
+        ${admin && closed ? `<button class="btn sm ghost" style="margin-top:10px" data-action="pb-learn" data-id="${i.id}">${icon('layers', 13)} Learn a playbook from this incident</button>` : ''}</div>`;
+      const tks = rsp.tickets || [];
+      const provs = rsp.ticket_providers || [];
+      const PROV = { jira: 'Jira', servicenow: 'ServiceNow', github: 'GitHub' };
+      responseCard += `<div class="card card-pad"><div class="section-head"><h2>Tickets</h2>${tks.length ? `<button class="btn sm ghost" data-action="tickets-sync">${icon('retry', 13)} Sync</button>` : ''}</div>
+        ${tks.map((k) => `<div class="row" style="padding:6px 0;border-top:1px solid var(--line);gap:8px"><span class="badge info">${esc(PROV[k.provider] || k.provider)}</span>
+          ${k.external_url && /^https?:/.test(k.external_url) ? `<a class="link mono" href="${esc(k.external_url)}" target="_blank" rel="noopener">${esc(k.external_key)}</a>` : `<b class="mono">${esc(k.external_key)}</b>`}
+          ${statusBadge(k.status)}<span class="muted small">${esc(k.external_status || '')}${k.last_synced_at ? ` · synced ${ago(k.last_synced_at)}` : ''}</span>${k.sync_error ? `<span class="danger-text small" title="${esc(k.sync_error)}">sync error</span>` : ''}</div>`).join('')}
+        ${provs.length ? `<div class="row" style="gap:6px;margin-top:10px">${provs.filter((p) => !tks.some((k) => k.provider === p && k.status !== 'closed')).map((p) => `<button class="btn sm" data-action="ticket-create" data-id="${i.id}" data-provider="${esc(p)}">${icon('plus', 13)} ${esc(PROV[p] || p)} ticket</button>`).join('')}</div>`
+          : `<p class="muted small" style="margin:6px 0 0">No ticketing connected.${admin ? ' <a class="link" href="#/response?tab=tickets">Connect Jira, ServiceNow or GitHub</a>.' : ''}</p>`}</div>`;
     }
     return page(`${esc(i.ref)} · ${esc(i.title)}`,
       `${prioDot(i.priority)} ${sevBadge(i.severity_label, i.severity)} ${verdictBadge(i.ai_verdict, i.ai_confidence)} ${statusBadge(i.status)}${i.demo ? ' <span class="badge">demo data</span>' : ''} ${dueText(i)}`,
@@ -1201,14 +1278,14 @@
   }
   views.events = async ({ overview, params }) => {
     const f = { q: params.get('q') || '', min: params.get('min') || '1', source: params.get('source') || '',
-      start: params.get('start') || '', end: params.get('end') || '', range: params.get('range') === '7d' ? '7d' : '24h' };
+      start: params.get('start') || '', end: params.get('end') || '', range: params.get('range') === '7d' ? '7d' : '24h', ip: params.get('ip') || '', asset: params.get('asset') || '' };
     const enc = encodeURIComponent;
-    const filters = `q=${enc(f.q)}&min_severity=${enc(f.min)}&source=${enc(f.source)}`;
+    const filters = `q=${enc(f.q)}&min_severity=${enc(f.min)}&source=${enc(f.source)}&source_ip=${enc(f.ip)}&asset=${enc(f.asset)}`;
     const [events, stats, o] = await Promise.all([
       api(`/events?${filters}&start=${enc(f.start)}&end=${enc(f.end)}`), api(`/events/stats?hours=${f.range === '7d' ? 168 : 24}&${filters}`), overview]);
     const link = (change = {}) => {
       const p = new URLSearchParams();
-      const next = { q: f.q, source: f.source, min: f.min === '1' ? '' : f.min, range: f.range === '7d' ? '7d' : '', ...change };
+      const next = { q: f.q, source: f.source, min: f.min === '1' ? '' : f.min, range: f.range === '7d' ? '7d' : '', ip: f.ip, asset: f.asset, ...change };
       Object.entries(next).forEach(([k, v]) => { if (v) p.set(k, v); });
       return `#/events${p.toString() ? `?${p}` : ''}`;
     };
@@ -1217,14 +1294,19 @@
     const list = (title, rows, toChange) => `<div><h3>${title}</h3><div class="hbars">${rows.length
       ? barList(rows.map((r) => ({ label: r.name, value: r.count, cls: 'series', href: link(toChange(r.name)) }))) : '<div class="muted small" style="padding:6px 0">Nothing yet</div>'}</div></div>`;
     const html = page('Events', 'Normalised detections from every connected engine. Click a bar or a row in the charts to filter.',
-      `<form class="row" data-form="events-filter"><input type="hidden" name="range" value="${f.range}">
+      `<form class="row" data-form="events-filter"><input type="hidden" name="range" value="${f.range}"><input type="hidden" name="ip" value="${esc(f.ip)}"><input type="hidden" name="asset" value="${esc(f.asset)}">
         <input type="text" name="q" value="${esc(f.q)}" placeholder="Search title, message, type, IP, user, asset" style="width:280px" aria-label="Search">
         <select name="source" style="width:auto" aria-label="Source" data-change="submit-form"><option value="">All sources</option>
           ${o.sources.map((s) => `<option value="${esc(s.source)}" ${s.source === f.source ? 'selected' : ''}>${esc(s.source)}</option>`).join('')}</select>
         <select name="min" style="width:auto" aria-label="Minimum severity" data-change="submit-form">${[['1', 'All severities'], ['4', 'Medium +'], ['7', 'High +'], ['9', 'Critical']]
           .map(([v, t]) => `<option value="${v}" ${v === f.min ? 'selected' : ''}>${t}</option>`).join('')}</select>
-        <button class="btn">Search</button>${f.q || f.source || f.min !== '1' || f.start ? '<a class="btn ghost" href="#/events">Clear</a>' : ''}</form>`,
-      `<div class="card card-pad">
+        <button class="btn">Search</button>${f.q || f.source || f.min !== '1' || f.start || f.ip || f.asset ? '<a class="btn ghost" href="#/events">Clear</a>' : ''}</form>`,
+      `<section class="card card-pad nl-card"><form data-form="events-ask" class="row"><span class="nl-ico">${icon('spark', 17)}</span>
+        <input type="text" name="question" placeholder="Ask in plain English, e.g. “failed ssh logins from 45.9.0.1 in the last 6 hours”" style="flex:1;min-width:240px" aria-label="Ask in plain English">
+        <label class="small row" style="gap:6px" title="Use the active AI provider; otherwise built-in rules translate the question"><input type="checkbox" name="use_ai" checked> AI</label>
+        <button class="btn primary">Translate</button></form><div id="nl-out"></div></section>
+      ${f.ip || f.asset ? `<div class="row" style="gap:6px;margin-bottom:12px">${f.ip ? `<span class="ioc-chip">source IP <b class="mono">${esc(f.ip)}</b> <a class="link" href="${link({ ip: '' })}" aria-label="Remove">×</a></span>` : ''}${f.asset ? `<span class="ioc-chip">asset <b>${esc(f.asset)}</b> <a class="link" href="${link({ asset: '' })}" aria-label="Remove">×</a></span>` : ''}</div>` : ''}
+      <div class="card card-pad">
         <div class="section-head" style="margin-bottom:6px"><h2>Event volume <span class="muted small">· ${stats.total.toLocaleString()} in the last ${f.range === '7d' ? '7 days' : '24 hours'}</span></h2>
           <div class="tabs"><a href="${link({ range: '' })}" class="${f.range === '24h' ? 'on' : ''}">24 hours</a><a href="${link({ range: '7d' })}" class="${f.range === '7d' ? 'on' : ''}">7 days</a></div></div>
         ${legend('sev', SEV_SERIES, sevTotals(buckets))}
@@ -1232,7 +1314,7 @@
         <div class="breakdowns">${list('By source', stats.sources, (name) => ({ source: name }))}${list('By type', stats.types, (name) => ({ q: name }))}
           ${list('Top source IPs', stats.ips, (name) => ({ q: name }))}${list('Top assets', stats.assets, (name) => ({ q: name }))}</div>
       </div>
-      ${f.start ? `<div class="callout info row" style="justify-content:space-between"><span>Showing events from <strong>${fmtTime(f.start)}</strong> to <strong>${fmtTime(f.end)}</strong>.</span><a class="btn sm" href="${link()}">Show all times</a></div>` : ''}
+      ${f.start ? `<div class="callout info row" style="justify-content:space-between"><span>Showing events from <strong>${fmtTime(f.start)}</strong>${f.end ? ` to <strong>${fmtTime(f.end)}</strong>` : ' until now'}.</span><a class="btn sm" href="${link()}">Show all times</a></div>` : ''}
       ${events.length ? `<div class="card">${eventTable(events)}</div>` : empty('No events match', 'Connect a source under Integrations, or widen the filter.', '', 'search')}`);
     const keep = `${f.q ? `&q=${enc(f.q)}` : ''}${f.source ? `&source=${enc(f.source)}` : ''}${f.min !== '1' ? `&min=${enc(f.min)}` : ''}${f.range === '7d' ? '&range=7d' : ''}`;
     return { html, mount: () => sevChart('events-volume', buckets, per, keep) };
@@ -2512,14 +2594,14 @@
       `${cmds.length ? `<div class="section-head"><h2>Server commands waiting (${cmds.length})</h2><a class="btn sm ghost" href="#/servers">History</a></div>
         <div class="cmd-list">${cmds.map((c) => cmdCard({ ...c, type: 'approval' }) + `<div class="muted small cmd-meta">Asked by ${esc(c.requested_by)} · ${fmtTime(c.created_at)} · expires ${fmtTime(c.expires_at)}</div>`).join('')}</div>` : ''}
       <div class="section-head"><h2>Response actions</h2></div>
-      <div class="callout info">No response executor is connected yet. Approving records your decision in the audit trail; it does not change any firewall, account or host.</div>
+      <div class="callout info">Approving an IP block or unblock runs it on a server you choose, with a time limit and a recorded undo (see <a class="link" href="#/response">Response</a>). Other actions are recorded with instructions for doing them by hand. AEGIS still refuses blocks on your own infrastructure or on single-sensor evidence.</div>
       ${list.length ? `<div class="card"><div class="table-scroll"><table>
         <tr><th>Request</th><th>Incident</th><th>Rationale</th><th>Status</th><th></th></tr>
         ${list.map((p) => `<tr><td><strong>${esc(p.action)}</strong><div class="mono">${esc(p.target)}</div><div class="muted small">${fmtTime(p.created_at)} · ${esc(p.requested_by)}</div></td>
           <td>${p.incident_id ? `<a class="ref" href="#/incidents/${p.incident_id}">INC-${String(p.incident_id).padStart(4, '0')}</a><div class="muted">${esc(p.incident_title || '')}</div>` : '—'}</td>
           <td class="wrap">${esc(p.rationale)}${p.decision_note ? `<div class="muted small">Note: ${esc(p.decision_note)}</div>` : ''}</td>
           <td>${statusBadge(p.status)}${p.decided_by ? `<div class="muted small">${esc(p.decided_by)} · ${fmtTime(p.decided_at)}</div>` : `<div class="muted small">expires ${fmtTime(p.expires_at)}</div>`}</td>
-          <td class="nowrap">${p.status === 'pending' && !isAdmin() ? '<span class="muted small">Waiting for an admin</span>' : ''}${p.status === 'pending' && isAdmin() ? `<button class="btn sm primary" data-action="decide" data-id="${p.id}" data-decision="approved" data-label="${esc(p.action)} → ${esc(p.target)}">Approve</button>
+          <td class="nowrap">${p.status === 'pending' && !isAdmin() ? '<span class="muted small">Waiting for an admin</span>' : ''}${p.status === 'pending' && isAdmin() ? `<button class="btn sm primary" data-action="decide" data-id="${p.id}" data-decision="approved" data-exec="${['block_ip', 'unblock_ip'].includes(p.action) ? 1 : ''}" data-label="${esc(p.action)} → ${esc(p.target)}">${['block_ip', 'unblock_ip'].includes(p.action) ? 'Approve &amp; run' : 'Approve'}</button>
             <button class="btn sm" data-action="decide" data-id="${p.id}" data-decision="denied" data-label="${esc(p.action)} → ${esc(p.target)}">Deny</button>` : ''}</td></tr>`).join('')}
       </table></div></div>` : empty('Nothing waiting', 'When the analyst recommends containment, the request appears here.', '', 'check')}`);
   };
@@ -2723,7 +2805,7 @@ Authorization: Bearer &lt;token&gt;
       <footer>Open ${esc(p.name.split(' ·')[0])} &rarr;</footer></a>`;
 
   /* ── AI SOC Agent Harness View (Runs, Trace Waterfall, Skills, Agents, Evals, MCP) ── */
-  const RUN_TONE = { completed: 'ok', running: 'info', waiting_approval: 'medium', failed: 'critical', cancelled: 'low' };
+  const RUN_TONE = { completed: 'ok', running: 'info', waiting_approval: 'medium', failed: 'critical', cancelled: 'low', interrupted: 'high' };
   const HARNESS_RISK_TONE = { 'read-only': 'ok', propose: 'medium', 'guarded-exec': 'high' };
   const STEP_TONE = { skill_match: 'info', memory: 'info', guidance: 'info', compaction: 'medium', checkpoint: 'medium', llm: '', tool: 'ok', subagent: 'info', policy: 'critical', guardrail: 'medium', final: 'ok' };
   let harnessCache = null;
@@ -2870,6 +2952,12 @@ Authorization: Bearer &lt;token&gt;
   views.harness = async ({ id, params }) => {
     if (id && id.startsWith('RUN-')) {
       const r = await api(`/harness/runs/${encodeURIComponent(id)}`);
+      clearTimeout(state.runTimer);
+      if (r.status === 'running') {
+        state.runTimer = setTimeout(() => {
+          if (location.hash.includes(id) && !document.hidden && !$('details.wf-step[open]') && !$('dialog[open]')) route({ soft: true });
+        }, 4000);
+      }
       const maxMs = Math.max(1, ...r.steps.map((s) => s.latency_ms || 0));
       const gTone = r.grounding_score >= 90 ? 'ok' : r.grounding_score >= 70 ? 'medium' : 'critical';
       const waterfall = r.steps.map((s) => {
@@ -2913,8 +3001,8 @@ Authorization: Bearer &lt;token&gt;
         ${entityMapCard(r.entities)}
         ${r.error ? `<div class="callout" style="margin-bottom:16px;border-color:var(--bad-line);background:var(--bad-soft);color:var(--bad)"><b>Error:</b> ${esc(r.error)}</div>` : ''}
         ${r.children && r.children.length ? `<div class="card card-pad" style="margin-bottom:16px"><h2>Delegated sub-agent runs</h2><div class="row" style="margin-top:10px">${r.children.map((c) => `<a class="btn sm" href="#/harness/${esc(c.id)}">${esc(c.id)} · ${esc(c.agent_slug)} (${esc(c.status)})</a>`).join('')}</div></div>` : ''}
-        ${r.status === 'waiting_approval' || r.status === 'completed' ? `<div class="card card-pad" style="margin-bottom:16px">
-          <div class="section-head" style="margin-bottom:8px"><h2>${r.status === 'waiting_approval' ? 'Checkpoint paused — resume after approval' : 'Continue run with operator guidance'}</h2></div>
+        ${['waiting_approval', 'completed', 'interrupted', 'failed'].includes(r.status) ? `<div class="card card-pad" style="margin-bottom:16px">
+          <div class="section-head" style="margin-bottom:8px"><h2>${r.status === 'waiting_approval' ? 'Checkpoint paused — resume after approval' : r.status === 'interrupted' ? 'Run interrupted — resume from the last checkpoint' : r.status === 'failed' ? 'Run failed — retry from the last checkpoint' : 'Continue run with operator guidance'}</h2></div>
           <form data-form="harness-resume" data-run="${esc(r.id)}" class="row">
             <input type="text" name="guidance" style="flex:1;min-width:260px" placeholder="${r.status === 'waiting_approval' ? 'e.g. Approved — verify containment succeeded and summarize' : 'e.g. Now also check Snort alerts for the same source IP'}">
             <button class="btn primary">${icon('play', 14)} Resume run</button>
@@ -3589,8 +3677,8 @@ Authorization: Bearer &lt;token&gt;
   }
 
   views.detections = async ({ params }) => {
-    const d = await api('/studio/detections');
-    const tab = ['mitre', 'rules', 'iocs'].includes(params.get('tab')) ? params.get('tab') : 'mitre';
+    const tab = ['mitre', 'sigma', 'ueba', 'intel', 'rules', 'iocs'].includes(params.get('tab')) ? params.get('tab') : 'mitre';
+    const [d, dd] = await Promise.all([api('/studio/detections'), ['sigma', 'ueba', 'intel'].includes(tab) ? api('/detect') : Promise.resolve(null)]);
     const ms = d.mitre.summary;
     const kpis = `<div class="stats app-stats" style="--n:4">
       <div class="card stat kpi still"><div class="kpi-top"><span>Active ATT&amp;CK techniques</span><div class="ico">${icon('radar', 16)}</div></div><b>${ms.active_techniques} / ${ms.total_techniques}</b><small>Observed across incidents</small></div>
@@ -3600,12 +3688,18 @@ Authorization: Bearer &lt;token&gt;
     </div>`;
     const tabs = `<nav class="harness-tabs">
       <a class="${tab === 'mitre' ? 'on' : ''}" href="#/detections?tab=mitre">${icon('radar', 15)}<span>MITRE ATT&amp;CK Heatmap</span><span class="ht-cnt">${ms.active_techniques}</span></a>
+      <a class="${tab === 'sigma' ? 'on' : ''}" href="#/detections?tab=sigma">${icon('shield', 15)}<span>Sigma &amp; YARA</span></a>
+      <a class="${tab === 'ueba' ? 'on' : ''}" href="#/detections?tab=ueba">${icon('users', 15)}<span>Behaviour (UEBA)</span></a>
+      <a class="${tab === 'intel' ? 'on' : ''}" href="#/detections?tab=intel">${icon('globe', 15)}<span>Threat-intel feeds</span></a>
       <a class="${tab === 'rules' ? 'on' : ''}" href="#/detections?tab=rules">${icon('spark', 15)}<span>AI Detection Rule Generator</span><span class="ht-cnt">${d.rules.length}</span></a>
       <a class="${tab === 'iocs' ? 'on' : ''}" href="#/detections?tab=iocs">${icon('globe', 15)}<span>IOC Watchlist &amp; Feeds</span><span class="ht-cnt">${d.iocs.length}</span></a>
     </nav>`;
 
     let body = '';
-    if (tab === 'mitre') {
+    if (tab === 'sigma') body = detectSigmaTab(dd, isAdmin());
+    else if (tab === 'ueba') body = detectUebaTab(dd.ueba, isAdmin());
+    else if (tab === 'intel') body = detectIntelTab(dd.intel, isAdmin());
+    else if (tab === 'mitre') {
       body = `<div class="card card-pad"><div class="section-head" style="margin-bottom:14px"><h2>MITRE ATT&amp;CK Enterprise Coverage Heatmap</h2><span class="muted small">Heat reflects incident volume &amp; severity; green dot indicates custom detection rule coverage.</span></div>
         <div class="mitre-grid">${d.mitre.tactics.map((t) => `<div class="mitre-col">
           <div class="mitre-th"><b>${esc(t.name)}</b><small class="mono">${esc(t.id)}</small></div>
@@ -3668,7 +3762,7 @@ Authorization: Bearer &lt;token&gt;
       body = addForm + (rows ? `<div class="card"><div class="table-scroll"><table><tr><th>Type</th><th>Value</th><th>Source</th><th class="num">Conf</th><th class="num">Matches</th><th>Notes</th><th></th></tr>${rows}</table></div></div>`
         : empty('Watchlist empty', 'Add an IOC above or click Sync Feodo Tracker C2 Feed to import live botnet C2 IPs.', '', 'globe'));
     }
-    return page('Detection & MITRE ATT&CK', 'Interactive MITRE ATT&CK coverage heatmap, AI Detection Rule Generator (Sigma/Wazuh/Loki/Snort), and live IOC Watchlist.', '', kpis + tabs + body);
+    return page('Detection & MITRE ATT&CK', 'ATT&CK coverage, Sigma and YARA rules running on every event, behaviour baselines (UEBA), threat-intel feeds, the AI rule generator and the IOC watchlist.', '', kpis + tabs + body);
   };
 
   views['threat-map'] = async () => {
@@ -3826,7 +3920,7 @@ Authorization: Bearer &lt;token&gt;
     const s = d.stats;
     const cfg = d.config;
     const admin = isAdmin();
-    const TABS = ['findings', 'adversaries', 'deception', 'redteam', 'scan', 'settings'];
+    const TABS = ['findings', 'adversaries', 'deception', 'redteam', 'integrity', 'scan', 'settings'];
     const tab = TABS.includes(params.get('tab')) ? params.get('tab') : 'findings';
     const blue = s.blue_score;
     const kpis = `<div class="stats app-stats" style="--n:5">
@@ -3840,7 +3934,7 @@ Authorization: Bearer &lt;token&gt;
     const tabs = `<nav class="harness-tabs" aria-label="AEGIS sections">
       ${t('findings', 'alert', 'Findings', s.findings_open)}${t('adversaries', 'radar', 'AI Adversaries', d.adversaries.length)}
       ${t('deception', 'eye', 'Traps &amp; Honeytokens', d.traps.length)}${t('redteam', 'play', 'Red vs Blue', d.redteam.length)}
-      ${t('scan', 'search', 'Injection Scanner')}${t('settings', 'tool', 'Settings')}</nav>`;
+      ${t('integrity', 'layers', 'Integrity')}${t('scan', 'search', 'Injection Scanner')}${t('settings', 'tool', 'Settings')}</nav>`;
 
     let body = '';
     if (tab === 'findings') {
@@ -3925,6 +4019,8 @@ Authorization: Bearer &lt;token&gt;
         + breakdown
         + (hist ? `<div class="card"><div class="card-pad" style="padding-bottom:10px"><h2>History</h2></div><div class="table-scroll"><table><tr><th>Run</th><th>When</th><th>Mode</th><th class="num">Caught</th><th>Score</th><th>By</th><th></th></tr>${hist}</table></div></div>`
           : empty('No red-team runs yet', 'Launch the red team above to measure how well CERBERUS resists AI-on-AI attacks.', '', 'play'));
+    } else if (tab === 'integrity') {
+      body = await aegisIntegrityTab(admin);
     } else if (tab === 'scan') {
       body = `<section class="card card-pad"><h2>Prompt-injection scanner</h2>
         <p class="muted small" style="margin:3px 0 10px">Paste any log line, payload, email or JSON. AEGIS de-obfuscates it and reports whether it would taint an AI run (threshold ${cfg.canary_threshold}).</p>
@@ -3957,6 +4053,339 @@ Authorization: Bearer &lt;token&gt;
     }
     return page('AI Defense (AEGIS)', 'Defends CERBERUS\'s own AI against attacking AI: prompt-injection firewall, taint lock, run canaries, action guards, AI-adversary detection, deception and continuous red-teaming.', '', kpis + tabs + body);
   };
+
+  // ───────────── Response loop: containments, learned playbooks, approval chains, ticketing ─────────────
+  const CONT_TONE = { pending_approval: 'info', applying: 'info', active: 'ok', review: 'high', rolling_back: 'medium', rolled_back: 'low', cancelled: 'low', failed: 'critical', rollback_failed: 'critical' };
+  const CONT_LIVE = new Set(['pending_approval', 'applying', 'active', 'review', 'rolling_back']);
+  const contBadge = (s) => `<span class="badge ${CONT_TONE[s] || ''}">${esc(String(s).replace(/_/g, ' '))}</span>`;
+  function untilText(when) {
+    if (!when) return 'no time limit';
+    const ms = new Date(when) - Date.now();
+    if (ms <= 0) return 'expired';
+    const h = Math.floor(ms / 3600e3); const m = Math.floor((ms % 3600e3) / 60e3);
+    return h >= 48 ? `in ${Math.round(h / 24)} days` : h ? `in ${h}h ${m}m` : `in ${m}m`;
+  }
+  const TTL_CHOICES = [['', 'Default limit'], ['1', '1 hour'], ['4', '4 hours'], ['24', '24 hours'], ['168', '7 days'], ['0', 'Permanent']];
+  const ttlSelect = (cls = 'act-ttl') => `<select class="${cls}" aria-label="Time limit" title="How long the block stays before CERBERUS acts on it">${TTL_CHOICES.map(([v, t]) => `<option value="${v}">${t}</option>`).join('')}</select>`;
+  const EXPIRY_TEXT = { rollback: 'auto-rollback', review: 'ask for review', keep: 'keep' };
+  function containmentRow(c, admin, compact = false) {
+    const live = CONT_LIVE.has(c.status);
+    const btns = admin && c.status === 'active' ? `<button class="btn sm" data-action="cont-undo" data-id="${c.id}" data-label="${esc(c.action)} ${esc(c.target)}">${icon('retry', 13)} Undo now</button>
+        <button class="btn sm ghost" data-action="cont-extend" data-id="${c.id}" data-hours="24">+24h</button>
+        ${c.on_expiry !== 'keep' ? `<button class="btn sm ghost" data-action="cont-extend" data-id="${c.id}" data-hours="0">Keep</button>` : ''}` : '';
+    return `<tr${live ? '' : ' class="muted-row"'}><td class="mono">#${c.id}</td>
+      <td><b>${esc(c.action.replace('_', ' '))}</b> <span class="mono">${esc(c.target)}</span><div class="muted small">on ${esc(c.server)} · by ${esc(c.created_by)} · ${ago(c.created_at)}</div></td>
+      ${compact ? '' : `<td>${c.incident_id ? `<a class="ref" href="#/incidents/${c.incident_id}">INC-${String(c.incident_id).padStart(4, '0')}</a><div class="muted small">${esc((c.incident_title || '').slice(0, 60))}</div>` : '—'}</td>`}
+      <td>${contBadge(c.status)}${c.note ? `<div class="muted small">${esc(c.note)}</div>` : ''}</td>
+      <td class="nowrap">${c.status === 'active' ? `${esc(untilText(c.expires_at))}<div class="muted small">then ${esc(EXPIRY_TEXT[c.on_expiry] || c.on_expiry)}</div>` : c.ended_at ? `<span class="muted small">ended ${ago(c.ended_at)}</span>` : '—'}</td>
+      <td class="nowrap">${btns}</td></tr>`;
+  }
+  const stepChips = (steps) => `<div class="step-chips">${steps.map((s, k) => `<span class="step-chip s-${esc(s.state || 'todo')}" title="${esc(s.text)}${s.command ? ` — ${esc(s.command)}` : ''}">${k + 1}. ${esc(s.state || 'todo')}</span>`).join('')}</div>`;
+  function runRow(r, compact = false) {
+    const open = ['running', 'waiting'].includes(r.status);
+    return `<tr><td class="mono">#${r.id}</td>${compact ? '' : `<td><a class="ref" href="#/incidents/${r.incident_id}">INC-${String(r.incident_id).padStart(4, '0')}</a></td>`}
+      <td><b>${esc(r.playbook_name)}</b><div class="muted small">on ${esc(r.server)} · ${esc(r.actor)} · ${ago(r.created_at)}</div></td>
+      <td>${statusBadge(r.status)}</td><td>${stepChips(r.steps)}</td>
+      <td class="nowrap">${open ? `<button class="btn sm ghost" data-action="pb-run-cancel" data-id="${r.id}">Cancel</button>` : ''}</td></tr>`;
+  }
+  const stepsToText = (steps) => steps.map((s) => (s.action ? `[${s.action}] ${s.text}` : s.command ? `$ ${s.command}  # ${s.text}` : s.text)).join('\n');
+  function textToSteps(text) {
+    return text.split('\n').map((l) => l.trim()).filter(Boolean).map((l) => {
+      let m = l.match(/^\[([a-z_]+)\]\s*(.*)$/);
+      if (m) return { action: m[1], text: m[2] || m[1] };
+      m = l.match(/^\$\s*(.+?)(?:\s+#\s*(.*))?$/);
+      if (m) return { command: m[1].trim(), text: (m[2] || m[1]).trim() };
+      return { text: l };
+    });
+  }
+  function playbookCard(p, admin, servers) {
+    const tone = { approved: 'ok', draft: 'medium', disabled: 'low' }[p.status] || '';
+    const steps = p.steps.map((s) => `<li>${s.action ? `<span class="badge info">${esc(s.action)}</span> ` : s.command ? `<code>${esc(s.command)}</code> ` : s.note ? `${icon('alert', 12)} ` : ''}${esc(s.text)}</li>`).join('');
+    return `<article class="card harness-card"><header><div><h3>${esc(p.name)}</h3>
+        <div class="row" style="gap:6px;margin-top:4px"><span class="badge ${tone}">${esc(p.status)}</span><span class="badge">${esc(p.origin === 'ai' ? 'AI-refined' : 'learned')}</span>
+          <span class="muted small">seen in ${p.incidents_seen} incident${p.incidents_seen === 1 ? '' : 's'} · used ${p.uses}×</span></div></div></header>
+      <div class="card-pad" style="padding-top:0"><div class="muted small">Matches: ${(p.match.keywords || []).map((k) => `<span class="ioc-chip">${esc(k)}</span>`).join(' ') || '—'}${p.match.rule_id ? ` · rule <span class="mono">${esc(p.match.rule_id)}</span>` : ''} · severity ≥ ${p.match.min_severity || 1}</div>
+        <ol class="pb-list">${steps}</ol>
+        ${p.source_incident_id ? `<div class="muted small">Learned from <a class="link" href="#/incidents/${p.source_incident_id}">INC-${String(p.source_incident_id).padStart(4, '0')}</a>${p.approved_by ? ` · approved by ${esc(p.approved_by)}` : ''}</div>` : ''}
+        ${admin ? `<div class="row" style="gap:10px;margin-top:10px"><label class="small row" style="gap:6px"><span class="switch"><input type="checkbox" data-change="pb-auto" data-id="${p.id}" ${p.auto_propose ? 'checked' : ''}><span></span></span>Auto-propose for new matches</label>
+          <select data-change="pb-server" data-id="${p.id}" style="width:auto" aria-label="Default server"><option value="">Default server: global</option>${servers.map((s) => `<option ${s === p.default_server ? 'selected' : ''}>${esc(s)}</option>`).join('')}</select></div>` : ''}</div>
+      ${admin ? `<footer><span class="muted small">Updated ${ago(p.updated_at)}</span><span class="spacer"></span>
+        ${p.status !== 'approved' ? `<button class="btn sm primary" data-action="pb-status" data-id="${p.id}" data-status="approved">${icon('check', 13)} Approve</button>` : `<button class="btn sm ghost" data-action="pb-status" data-id="${p.id}" data-status="disabled">Disable</button>`}
+        <button class="btn sm ghost" data-action="pb-edit" data-id="${p.id}">${icon('edit', 13)} Edit</button>
+        <button class="btn sm ghost danger-text" data-action="pb-delete" data-id="${p.id}" data-label="${esc(p.name)}">${icon('trash', 13)}</button></footer>` : ''}</article>`;
+  }
+
+  views.response = async ({ params }) => {
+    const d = await api('/response');
+    state.responseData = d;
+    const admin = isAdmin();
+    const TABS = ['containments', 'playbooks', 'runs', 'tickets', 'settings'];
+    const tab = TABS.includes(params.get('tab')) ? params.get('tab') : 'containments';
+    const live = d.containments.filter((c) => CONT_LIVE.has(c.status));
+    const soon = live.filter((c) => c.status === 'active' && c.expires_at && new Date(c.expires_at) - Date.now() < 86400e3).length;
+    const drafts = d.playbooks.filter((p) => p.status === 'draft').length;
+    const openRuns = d.runs.filter((r) => ['running', 'waiting'].includes(r.status)).length;
+    const openTickets = d.tickets.filter((t) => t.status !== 'closed').length;
+    const kpis = `<div class="stats app-stats" style="--n:4">
+      <div class="card stat kpi still t-${live.length ? 'medium' : 'ok'}"><div class="kpi-top"><span>Live containments</span><div class="ico">${icon('shield', 16)}</div></div><b>${live.length}</b><small>${soon} expire within 24h</small></div>
+      <div class="card stat kpi still t-${drafts ? 'medium' : 'ok'}"><div class="kpi-top"><span>Learned playbooks</span><div class="ico">${icon('layers', 16)}</div></div><b>${d.playbooks.length}</b><small>${drafts} draft${drafts === 1 ? '' : 's'} waiting for review</small></div>
+      <div class="card stat kpi still t-${openRuns ? 'high' : 'ok'}"><div class="kpi-top"><span>Approval chains</span><div class="ico">${icon('play', 16)}</div></div><b>${openRuns}</b><small>running or waiting for a step</small></div>
+      <div class="card stat kpi still"><div class="kpi-top"><span>Open tickets</span><div class="ico">${icon('inbox', 16)}</div></div><b>${openTickets}</b><small>${esc((d.ticketing.providers || []).join(', ') || 'no ticketing connected')}</small></div></div>`;
+    const t = (id, ic, label, cnt) => `<a class="${tab === id ? 'on' : ''}" href="#/response?tab=${id}">${icon(ic, 15)}<span>${label}</span>${cnt === undefined ? '' : `<span class="ht-cnt">${cnt}</span>`}</a>`;
+    const tabs = `<nav class="harness-tabs" aria-label="Response sections">${t('containments', 'shield', 'Containments', live.length)}${t('playbooks', 'layers', 'Learned playbooks', d.playbooks.length)}
+      ${t('runs', 'play', 'Approval chains', d.runs.length)}${t('tickets', 'inbox', 'Ticketing', d.tickets.length)}${t('settings', 'tool', 'Settings')}</nav>`;
+    let body = '';
+    if (tab === 'containments') {
+      body = `<section class="card card-pad" style="margin-bottom:18px"><h2>Every block has an exit</h2><p class="muted small" style="margin:4px 0 0">
+        When an approved block runs, CERBERUS records how to undo it and a time limit. At the limit it rolls back automatically, asks a human to review, or keeps it, as chosen when it was approved.
+        Default: ${d.config.default_ttl_hours ? `${d.config.default_ttl_hours}h then ${esc(EXPIRY_TEXT[d.config.on_expiry])}` : 'no time limit'}.</p></section>`
+        + (d.containments.length ? `<div class="card"><div class="table-scroll"><table><tr><th>#</th><th>Action</th><th>Incident</th><th>Status</th><th>Time limit</th><th></th></tr>
+          ${d.containments.map((c) => containmentRow(c, admin)).join('')}</table></div></div>`
+          : empty('No containments yet', 'Blocks approved from incidents, playbooks or AI approvals appear here with their time limit and undo.', '', 'shield'));
+    } else if (tab === 'playbooks') {
+      body = `<section class="card card-pad" style="margin-bottom:18px"><h2>Playbooks learned from your own cases</h2><p class="muted small" style="margin:4px 0 0">
+        When an incident is resolved, CERBERUS turns the response steps that actually ran into a draft playbook${d.config.ai_refine_playbooks ? ', tidied by the AI' : ''}. Similar later incidents reinforce it instead of creating duplicates.
+        Only approved playbooks are offered on incidents; only read-only checks and known response actions are kept as runnable steps.</p></section>`
+        + (d.playbooks.length ? `<div class="harness-grid">${d.playbooks.map((p) => playbookCard(p, admin, d.servers)).join('')}</div>`
+          : empty('Nothing learned yet', 'Resolve an incident where response steps ran, or use “Learn a playbook” on a resolved incident.', '', 'layers'));
+    } else if (tab === 'runs') {
+      body = d.runs.length ? `<div class="card"><div class="table-scroll"><table><tr><th>#</th><th>Incident</th><th>Playbook</th><th>Status</th><th>Steps</th><th></th></tr>${d.runs.map((r) => runRow(r)).join('')}</table></div></div>`
+        : empty('No approval chains yet', 'Use “Run whole playbook” on an incident. Each step is proposed only after the previous one finished, and every step still needs approval.', '', 'play');
+    } else if (tab === 'tickets') {
+      const c = d.ticketing;
+      const rows = d.tickets.map((k) => `<tr><td><span class="badge info">${esc(k.provider)}</span></td>
+        <td>${k.external_url && /^https?:/.test(k.external_url) ? `<a class="link mono" href="${esc(k.external_url)}" target="_blank" rel="noopener">${esc(k.external_key)}</a>` : `<span class="mono">${esc(k.external_key)}</span>`}</td>
+        <td>${k.incident_id ? `<a class="ref" href="#/incidents/${k.incident_id}">INC-${String(k.incident_id).padStart(4, '0')}</a><div class="muted small">${esc((k.incident_title || '').slice(0, 60))}</div>` : '—'}</td>
+        <td>${statusBadge(k.status)}${k.external_status ? `<div class="muted small">${esc(k.external_status)}</div>` : ''}</td>
+        <td class="nowrap muted small">${k.last_synced_at ? ago(k.last_synced_at) : 'never'}${k.sync_error ? `<div class="danger-text">${esc(k.sync_error.slice(0, 80))}</div>` : ''}</td></tr>`).join('');
+      const hook = c.webhook_token ? `${location.origin}/api/v1/tickets/webhook?token=${c.webhook_token}` : '';
+      const fld = (k, label, type = 'text', ph = '') => `<label class="fl"><span>${label}</span><input type="${type}" name="${k}" value="${type === 'password' ? '' : esc(c[k] || '')}" placeholder="${esc(type === 'password' && c[`has_${k}`] ? '•••••• saved — leave blank to keep' : ph)}" autocomplete="off"></label>`;
+      const cfgForm = admin ? `<section class="card card-pad" style="margin-top:18px"><h2>Ticketing connections</h2>
+        <p class="muted small" style="margin:4px 0 12px">Tickets are created from an incident, kept in sync every 5 minutes (or instantly with the webhook), and closing either side closes the other. Secrets are encrypted at rest.</p>
+        <form data-form="ticketing-config"><div class="form-grid">
+          <h3 class="span2">Jira</h3>${fld('jira_url', 'Site URL', 'text', 'https://yourco.atlassian.net')}${fld('jira_project', 'Project key', 'text', 'SOC')}
+          ${fld('jira_email', 'Account email')}${fld('jira_token', 'API token', 'password')}${fld('jira_issue_type', 'Issue type', 'text', 'Task')}<span></span>
+          <h3 class="span2">ServiceNow</h3>${fld('snow_url', 'Instance URL', 'text', 'https://yourco.service-now.com')}${fld('snow_user', 'User')}${fld('snow_password', 'Password', 'password')}<span></span>
+          <h3 class="span2">GitHub Issues</h3>${fld('github_repo', 'Repository', 'text', 'owner/repo')}${fld('github_token', 'Token', 'password')}
+          <label class="row span2" style="gap:8px"><span class="switch"><input type="checkbox" name="close_incident_on_ticket_close" ${c.close_incident_on_ticket_close ? 'checked' : ''}><span></span></span>Resolve the incident when its ticket is closed</label>
+          <label class="row span2" style="gap:8px"><span class="switch"><input type="checkbox" name="close_ticket_on_incident_resolve" ${c.close_ticket_on_incident_resolve ? 'checked' : ''}><span></span></span>Close the ticket (with a resolution comment) when the incident is resolved</label></div>
+          ${hook ? `<div class="callout info" style="margin-top:12px"><b>Inbound webhook</b> — point a Jira or ServiceNow webhook here for instant two-way sync:<div class="row" style="margin-top:6px"><code class="mono small" style="word-break:break-all;flex:1">${esc(hook)}</code><button type="button" class="btn sm ghost" data-action="copy-text" data-text="${esc(hook)}">${icon('copy', 13)} Copy</button></div></div>` : ''}
+          <div class="row" style="margin-top:12px"><button class="btn primary">${icon('check', 15)} Save ticketing</button></div><div class="form-error"></div></form></section>` : '';
+      body = `<div class="section-head"><h2>Linked tickets</h2><button class="btn sm" data-action="tickets-sync">${icon('retry', 13)} Sync now</button></div>`
+        + (rows ? `<div class="card"><div class="table-scroll"><table><tr><th>System</th><th>Ticket</th><th>Incident</th><th>Status</th><th>Synced</th></tr>${rows}</table></div></div>`
+          : empty('No tickets yet', 'Create a Jira, ServiceNow or GitHub ticket from any incident page.', '', 'inbox')) + cfgForm;
+    } else {
+      const c = d.config;
+      const dis = admin ? '' : 'disabled';
+      const chk = (k, label, help) => `<label class="row" style="gap:10px;align-items:flex-start;margin-bottom:12px"><span class="switch"><input type="checkbox" name="${k}" ${c[k] ? 'checked' : ''} ${dis}><span></span></span><span><b>${label}</b><div class="muted small">${help}</div></span></label>`;
+      body = `<section class="card card-pad"><h2>Response settings</h2>${admin ? '' : '<p class="muted small">Only administrators can change these.</p>'}
+        <form data-form="response-config" style="margin-top:12px;max-width:760px">
+          <label style="display:block;margin-bottom:12px"><b>Default time limit (hours)</b><div class="muted small">How long a block lasts unless a different limit is chosen. 0 means no limit.</div><input type="number" name="default_ttl_hours" min="0" max="2160" value="${c.default_ttl_hours}" style="width:120px;margin-top:4px" ${dis}></label>
+          <label style="display:block;margin-bottom:12px"><b>At the time limit</b><select name="on_expiry" style="width:280px;margin-top:4px;display:block" ${dis}>
+            ${Object.entries({ rollback: 'Roll back automatically', review: 'Ask a human (approve to unblock, deny to keep)', keep: 'Keep it (no expiry)' }).map(([v, l]) => `<option value="${v}" ${c.on_expiry === v ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+          <label style="display:block;margin-bottom:12px"><b>Default response server</b><div class="muted small">Where approved AI blocks run when no server is chosen.</div><select name="default_server" style="width:280px;margin-top:4px" ${dis}><option value="">None — ask every time</option>${d.servers.map((s) => `<option ${s === c.default_server ? 'selected' : ''}>${esc(s)}</option>`).join('')}</select></label>
+          ${chk('learn_playbooks', 'Learn playbooks from resolved incidents', 'Draft a playbook from the steps that ran whenever an incident is resolved.')}
+          ${chk('ai_refine_playbooks', 'Let the AI tidy learned playbooks', 'Uses the active AI provider to name steps and generalise them. Output is still restricted to read-only checks and known actions.')}
+          ${chk('chat_approvals', 'Approvals in chat', 'Post every pending approval to your ChatOps channels (Slack, Teams, Discord) with one-tap links to the on-call view.')}
+          ${admin ? `<button class="btn primary">${icon('check', 15)} Save</button>` : ''}<div class="form-error"></div></form></section>`;
+    }
+    return page('Response', 'Close the loop: time-limited containment with one-click undo, playbooks learned from your own incidents, approval chains, and two-way ticketing.', '', kpis + tabs + body);
+  };
+
+  // ───────────── Shift handover ─────────────
+  views.handover = async ({ params }) => {
+    const hours = Number(params.get('hours')) || 0;
+    const h = await api(`/handover${hours ? `?hours=${hours}` : ''}`);
+    const cfg = h.config;
+    const admin = isAdmin();
+    const kpis = `<div class="stats app-stats" style="--n:4">
+      <div class="card stat kpi still t-${h.new_incidents.length ? 'medium' : 'ok'}"><div class="kpi-top"><span>New incidents</span><div class="ico">${icon('alert', 16)}</div></div><b>${h.new_incidents.length}</b><small>${h.events_total.toLocaleString()} events in ${h.hours}h</small></div>
+      <div class="card stat kpi still t-${h.open_high.length ? 'high' : 'ok'}"><div class="kpi-top"><span>Open high / critical</span><div class="ico">${icon('shield', 16)}</div></div><b>${h.open_high.length}</b><small>${h.overdue.length} overdue</small></div>
+      <div class="card stat kpi still t-${h.pending_approvals.length + h.pending_commands.length ? 'high' : 'ok'}"><div class="kpi-top"><span>Waiting on a human</span><div class="ico">${icon('check', 16)}</div></div><b>${h.pending_approvals.length + h.pending_commands.length}</b><small>approvals and commands</small></div>
+      <div class="card stat kpi still"><div class="kpi-top"><span>Resolved</span><div class="ico">${icon('inbox', 16)}</div></div><b>${h.resolved.length}</b><small>this shift</small></div></div>`;
+    const hourSel = `<select data-change="handover-hours" style="width:auto" aria-label="Shift length">${[4, 8, 12, 24, 48].map((n) => `<option value="${n}" ${n === h.hours ? 'selected' : ''}>Last ${n} hours</option>`).join('')}</select>`;
+    const cfgForm = admin ? `<details class="card card-pad" style="margin-top:18px"><summary style="cursor:pointer"><b>Automatic handover</b> <span class="muted small">${cfg.auto_post ? `posts to chat at ${cfg.shift_hours_utc.map((x) => `${String(x).padStart(2, '0')}:00`).join(' and ')} UTC` : 'off'}</span></summary>
+      <form data-form="handover-config" style="margin-top:12px;max-width:640px">
+        <label class="row" style="gap:10px;margin-bottom:10px"><span class="switch"><input type="checkbox" name="auto_post" ${cfg.auto_post ? 'checked' : ''}><span></span></span>Post the handover to every ChatOps channel at each shift change</label>
+        <label class="row" style="gap:10px;margin-bottom:10px"><span class="switch"><input type="checkbox" name="ai_narrative" ${cfg.ai_narrative ? 'checked' : ''}><span></span></span>Include an AI-written summary in the automatic post</label>
+        <div class="row"><label class="fl"><span>Shift changes (UTC hours)</span><input type="text" name="shift_hours_utc" value="${esc(cfg.shift_hours_utc.join(', '))}" style="width:160px"></label>
+          <label class="fl"><span>Window (hours)</span><input type="number" name="window_hours" min="1" max="72" value="${cfg.window_hours}" style="width:100px"></label>
+          <button class="btn primary" style="align-self:flex-end">${icon('check', 15)} Save</button></div><div class="form-error"></div></form></details>` : '';
+    return page('Shift handover', 'Everything the next analyst needs: what happened, what is still open, what is waiting on a human, and what the AI and detections found.',
+      `${hourSel}<button class="btn" data-action="copy-text" data-text="${esc(h.markdown)}">${icon('copy', 15)} Copy</button>
+       <button class="btn" data-action="handover-post" data-hours="${h.hours}">${icon('send', 15)} Post to chat</button>
+       <button class="btn primary" data-action="handover-narrate" data-hours="${h.hours}">${icon('spark', 15)} AI summary</button>`,
+      `${kpis}<div id="handover-ai"></div><div class="card card-pad handover-doc">${md(h.markdown)}</div>${cfgForm}`);
+  };
+
+  // ───────────── On-call (mobile-first) ─────────────
+  views.oncall = async ({ params }) => {
+    const d = await api('/oncall');
+    state.oncall = d;
+    const focus = params.get('focus') || '';
+    const admin = d.is_admin;
+    const appr = d.approvals.map((p) => {
+      const exec = ['block_ip', 'unblock_ip'].includes(p.action);
+      return `<article class="oc-card" id="approval-${p.id}"><div class="oc-top"><span class="badge high">AI approval</span>${p.incident_severity ? sevBadge(p.incident_severity >= 9 ? 'critical' : p.incident_severity >= 7 ? 'high' : 'medium', p.incident_severity) : ''}<span class="muted small">${ago(p.created_at)}</span></div>
+        <h3>${esc(p.action.replace('_', ' '))} <span class="mono">${esc(p.target)}</span></h3>
+        ${p.incident_id ? `<a class="link small" href="#/incidents/${p.incident_id}">INC-${String(p.incident_id).padStart(4, '0')} · ${esc((p.incident_title || '').slice(0, 70))}</a>` : ''}
+        <p class="small">${esc(p.rationale || '')}</p>
+        ${admin ? `<div class="oc-actions"><button class="btn primary" data-action="decide" data-id="${p.id}" data-decision="approved" data-exec="${exec ? 1 : ''}" data-act="${esc(p.action)}" data-label="${esc(p.action)} → ${esc(p.target)}">${icon('check', 16)} Approve${exec ? ' & run' : ''}</button>
+          <button class="btn" data-action="decide" data-id="${p.id}" data-decision="denied" data-label="${esc(p.action)} → ${esc(p.target)}">${icon('close', 16)} Deny</button></div>` : '<p class="muted small">Waiting for an admin.</p>'}</article>`;
+    }).join('');
+    const cmds = d.commands.map((c) => `<article class="oc-card" id="cmd-${c.id}"><div class="oc-top"><span class="badge ${c.risk === 'read-only' ? 'info' : c.risk === 'disruptive' ? 'critical' : 'high'}">${esc(c.risk)}</span><span class="muted small">${esc(c.server)} · ${ago(c.created_at)}</span></div>
+        <pre class="sample mono small">${esc(c.command)}</pre><p class="small">${esc(c.reason || '')}</p><div class="muted small">Asked by ${esc(c.requested_by)}</div>
+        <div class="oc-actions"><button class="btn primary" data-action="cmd-decide" data-id="${c.id}" data-decision="approved" data-server="${esc(c.server)}" data-command="${esc(c.command)}" data-risk="${esc(c.risk)}">${icon('check', 16)} Approve</button>
+          <button class="btn" data-action="cmd-decide" data-id="${c.id}" data-decision="denied" data-server="${esc(c.server)}" data-command="${esc(c.command)}" data-risk="${esc(c.risk)}">${icon('close', 16)} Deny</button></div></article>`).join('');
+    const conts = d.containments.map((c) => `<article class="oc-card"><div class="oc-top">${contBadge(c.status)}<span class="muted small">${esc(c.server)}</span></div>
+        <h3>${esc(c.action.replace('_', ' '))} <span class="mono">${esc(c.target)}</span></h3>
+        <div class="small">${c.status === 'active' ? `${esc(untilText(c.expires_at))}, then ${esc(EXPIRY_TEXT[c.on_expiry] || c.on_expiry)}` : esc(c.note || '')}</div>
+        ${admin && c.status === 'active' ? `<div class="oc-actions"><button class="btn" data-action="cont-undo" data-id="${c.id}" data-label="${esc(c.action)} ${esc(c.target)}">${icon('retry', 16)} Undo</button>
+          <button class="btn" data-action="cont-extend" data-id="${c.id}" data-hours="24">+24h</button></div>` : ''}</article>`).join('');
+    const incs = d.incidents.map((i) => `<article class="oc-card" id="inc-${i.id}"><div class="oc-top">${sevBadge(i.severity >= 9 ? 'critical' : 'high', i.severity)}${statusBadge(i.status)}<span class="muted small">${ago(i.last_seen)}</span></div>
+        <h3><a class="link" href="#/incidents/${i.id}">${esc(i.title)}</a></h3>
+        <div class="muted small">${i.source_ip ? `from <span class="mono">${esc(i.source_ip)}</span> · ` : ''}${i.assignee ? `owner ${esc(i.assignee)}` : 'unassigned'}${i.ai_verdict ? ` · AI: ${esc(i.ai_verdict)}` : ''}</div>
+        <div class="oc-actions">${i.status === 'open' ? `<button class="btn" data-action="oc-status" data-id="${i.id}" data-status="investigating">${icon('eye', 16)} Ack</button>` : ''}
+          <button class="btn" data-action="oc-status" data-id="${i.id}" data-status="resolved">${icon('check', 16)} Resolve</button>
+          <a class="btn ghost" href="#/incidents/${i.id}">Open</a></div></article>`).join('');
+    const sec = (title, n, html, none) => `<section class="oc-sec"><h2>${title} <span class="ht-cnt">${n}</span></h2>${html || `<p class="muted small">${none}</p>`}</section>`;
+    return {
+      html: `<div class="page oncall"><div class="oc-head"><div><h1>On-call</h1><p class="muted small">Approve, deny, contain and acknowledge from your phone. Refreshes on its own.</p></div><button class="btn ghost" data-action="reload">${icon('retry', 16)}</button></div>
+        ${sec('Needs a decision', d.approvals.length + d.commands.length, appr + cmds, 'Nothing is waiting for approval.')}
+        ${sec('Hot incidents', d.incidents.length, incs, 'No open high or critical incidents.')}
+        ${sec('Live containments', d.containments.length, conts, 'No blocks are in force.')}</div>`,
+      mount: () => {
+        if (!focus) return;
+        const el = document.getElementById(focus);
+        if (el) { el.classList.add('oc-focus'); el.scrollIntoView({ block: 'center' }); }
+      },
+    };
+  };
+
+  // ───────────── Detection extensions (rendered inside the Detection page) ─────────────
+  function detectSigmaTab(dd, admin) {
+    const cov = (b) => (b.coverage || []).map((c) => `<span class="ioc-chip ${c.how === 'text' || c.how === 'missing' ? 'warn' : ''}" title="${esc(c.field)} → ${esc(c.resolved || 'free text')} (${esc(c.how)})">${esc(c.field)}${c.how === 'alias' || c.how === 'mapped' ? ` → ${esc(c.resolved)}` : c.how === 'text' ? ' ≈ text' : ''}</span>`).join(' ');
+    const rows = dd.rules.map((r) => {
+      const runnable = ['sigma', 'yara'].includes(r.format);
+      const b = r.backtest || {};
+      return `<tr><td><b>${esc(r.name)}</b><div class="row" style="gap:4px;margin-top:3px"><span class="badge info">${esc(r.format)}</span>${r.mitre_technique ? `<span class="badge">${esc(r.mitre_technique)}</span>` : ''}${(r.tags || '').split(',').filter(Boolean).slice(0, 3).map((x) => `<span class="badge">${esc(x)}</span>`).join('')}</div></td>
+        <td class="num">${r.severity}</td>
+        <td>${runnable ? (r.last_error ? `<span class="badge critical" title="${esc(r.last_error)}">error</span><div class="muted small">${esc(r.last_error.slice(0, 80))}</div>` : `<label class="switch" title="Run on new events"><input type="checkbox" data-change="rule-toggle" data-id="${r.id}" ${r.enabled ? 'checked' : ''} ${admin ? '' : 'disabled'}><span></span></label>`) : '<span class="muted small">reference only</span>'}</td>
+        <td class="num">${r.hits ? `<b>${r.hits}</b><div class="muted small">${ago(r.last_hit_at)}</div>` : '<span class="muted">0</span>'}</td>
+        <td class="small">${b.tested ? `${b.matches} / ${b.tested.toLocaleString()} · <b>${b.per_day ?? '—'}</b>/day<div style="margin-top:3px">${cov(b)}</div>` : '—'}</td>
+        <td class="nowrap">${admin && runnable ? `<button class="btn sm ghost" data-action="rule-fieldmap" data-id="${r.id}" data-map="${esc(JSON.stringify(r.field_map || {}))}" title="Map rule fields to CERBERUS fields">Fields</button>
+          <button class="btn sm ghost" data-action="rule-adapt" data-id="${r.id}" title="Let the AI fix unmapped fields">${icon('spark', 13)} Adapt</button>` : ''}
+          ${admin ? `<button class="btn sm ghost danger-text" data-action="rule-delete" data-id="${r.id}" data-label="${esc(r.name)}">${icon('trash', 13)}</button>` : ''}</td></tr>`;
+    }).join('');
+    const form = admin ? `<section class="card card-pad" style="margin-bottom:18px"><div class="section-head" style="margin:0 0 8px"><div><h2>Import Sigma or YARA rules</h2>
+        <p class="muted small" style="margin:3px 0 0">Paste one or many Sigma rules (YAML, multi-document) or YARA rules, or give a URL (GitHub links work). Every import is backtested against your stored events first so you see how noisy it is before it goes live.</p></div>
+        <button type="button" class="btn" data-action="detect-run">${icon('play', 15)} Run detections now</button></div>
+      <form data-form="detect-import"><textarea name="text" rows="8" style="width:100%;font-family:var(--mono, monospace)" placeholder="title: SSH login with a non-existent user&#10;logsource: {product: linux, service: sshd}&#10;detection:&#10;  selection:&#10;    title|contains: 'Invalid user'&#10;  condition: selection&#10;level: medium"></textarea>
+        <div class="row" style="margin-top:8px"><input type="text" name="url" placeholder="…or a URL to a rule file" style="flex:1;min-width:220px">
+          <label class="small row" style="gap:6px"><input type="checkbox" name="enable" checked> Enable on import</label>
+          <button type="submit" class="btn" name="mode" value="test">${icon('search', 15)} Backtest only</button>
+          <button type="submit" class="btn primary" name="mode" value="import">${icon('plus', 15)} Import</button></div><div class="form-error"></div></form>
+      <div id="detect-bt-out" style="margin-top:12px"></div></section>` : '';
+    return form + (rows ? `<div class="card"><div class="table-scroll"><table><tr><th>Rule</th><th class="num">Sev</th><th>Live</th><th class="num">Hits</th><th>Backtest &amp; field coverage</th><th></th></tr>${rows}</table></div></div>`
+      : empty('No rules yet', 'Import Sigma or YARA rules above, or generate one with the AI rule generator.', '', 'shield'));
+  }
+  const UEBA_KIND = { ueba_unusual_hour: ['Unusual login hour', 'medium'], ueba_new_country: ['New country', 'high'], ueba_impossible_travel: ['Impossible travel', 'critical'], ueba_bruteforce_success: ['Brute force then success', 'critical'], ueba_volume_spike: ['Volume spike', 'medium'], ueba_new_behavior: ['New behaviour on asset', 'medium'] };
+  function detectUebaTab(u, admin) {
+    const c = u.config;
+    const rows = u.findings.map((f) => { const k = UEBA_KIND[f.kind] || [f.kind, 'info']; return `<tr><td class="nowrap muted small">${ago(f.event_ts || f.ts)}</td><td><span class="badge ${k[1]}">${esc(k[0])}</span></td>
+      <td class="mono">${esc(f.entity)}</td><td>${aegisMeter(f.score)}</td><td class="wrap small">${esc(f.detail.reason || f.detail.summary || Object.entries(f.detail).slice(0, 4).map(([a, b]) => `${a}: ${typeof b === 'object' ? JSON.stringify(b) : b}`).join(' · '))}</td></tr>`; }).join('');
+    const users = u.users.map((x) => `<tr><td class="mono">${esc(x.username)}</td><td class="num">${x.n}</td><td class="nowrap muted small">${ago(x.last)}</td><td><button class="btn sm ghost" data-action="ueba-profile" data-user="${esc(x.username)}">Baseline</button></td></tr>`).join('');
+    const num = (k, label, step = 1) => `<label class="fl"><span>${label}</span><input type="number" name="${k}" value="${esc(c[k])}" step="${step}" style="width:110px" ${admin ? '' : 'disabled'}></label>`;
+    return `<section class="card card-pad" style="margin-bottom:18px"><div class="section-head" style="margin:0"><div><h2>Behaviour baselines (UEBA)</h2>
+        <p class="muted small" style="margin:3px 0 0">Learns each account's normal login hours, countries and volume over ${c.baseline_days} days, then flags logins at rare hours, new countries, impossible travel, brute force that ended in success, volume spikes, and event types an asset has never produced. Runs every 15 minutes${u.last_run ? `; last ${ago(u.last_run)}` : ''}.</p></div>
+        <button type="button" class="btn" data-action="detect-run">${icon('play', 15)} Analyse now</button></div></section>
+      <div class="split"><div class="stack">${rows ? `<div class="card"><div class="card-pad" style="padding-bottom:8px"><h2>Findings</h2></div><div class="table-scroll"><table><tr><th>When</th><th>Type</th><th>Entity</th><th>Score</th><th>Why</th></tr>${rows}</table></div></div>`
+        : empty('No anomalies yet', 'Findings appear once accounts have a baseline (at least ' + c.min_logins + ' logins).', '', 'activity')}</div>
+      <div class="stack"><div class="card"><div class="card-pad" style="padding-bottom:8px"><h2>Accounts with a baseline</h2></div>${users ? `<div class="table-scroll"><table><tr><th>User</th><th class="num">Logins</th><th>Last</th><th></th></tr>${users}</table></div>` : '<p class="muted small" style="padding:0 18px 18px">No logins seen yet.</p>'}</div>
+        <div class="card card-pad"><h2>Settings</h2><form data-form="ueba-config" style="margin-top:10px">
+          <label class="row" style="gap:8px;margin-bottom:8px"><span class="switch"><input type="checkbox" name="enabled" ${c.enabled ? 'checked' : ''} ${admin ? '' : 'disabled'}><span></span></span>UEBA enabled</label>
+          <label class="row" style="gap:8px;margin-bottom:8px"><span class="switch"><input type="checkbox" name="geo_lookup" ${c.geo_lookup ? 'checked' : ''} ${admin ? '' : 'disabled'}><span></span></span>Look up the country of public login IPs (ip-api.com, cached)</label>
+          <div class="row" style="flex-wrap:wrap">${num('baseline_days', 'Baseline days')}${num('min_logins', 'Min logins')}${num('rare_hour_pct', 'Rare hour %')}${num('spike_z', 'Spike z-score', 0.5)}${num('travel_kmh', 'Max travel km/h')}${num('bruteforce_failures', 'Failures before success')}</div>
+          ${admin ? `<button class="btn primary" style="margin-top:8px">${icon('check', 15)} Save</button>` : ''}<div class="form-error"></div></form></div></div></div>`;
+  }
+  function detectIntelTab(ti, admin) {
+    const feeds = ti.feeds.map((f) => `<tr><td><b>${esc(f.name)}</b>${f.builtin ? ' <span class="badge">built-in</span>' : ''}<div class="muted small mono" style="word-break:break-all">${esc(f.url.slice(0, 90))}</div></td>
+      <td><span class="badge info">${esc(f.format)}</span> <span class="muted small">${esc(f.kind)}</span></td><td class="num"><b>${f.indicators.toLocaleString()}</b></td>
+      <td class="nowrap small">${f.last_sync ? ago(f.last_sync) : '<span class="muted">never</span>'} <span class="muted">· every ${f.interval_hours}h</span>${f.last_error ? `<div class="danger-text small">${esc(f.last_error.slice(0, 90))}</div>` : ''}</td>
+      <td class="nowrap">${admin ? `<label class="switch"><input type="checkbox" data-change="feed-toggle" data-id="${f.id}" ${f.enabled ? 'checked' : ''}><span></span></label>
+        <button class="btn sm ghost" data-action="feed-sync" data-id="${f.id}">${icon('retry', 13)} Sync</button>${f.builtin ? '' : `<button class="btn sm ghost danger-text" data-action="feed-delete" data-id="${f.id}" data-label="${esc(f.name)}">${icon('trash', 13)}</button>`}` : (f.enabled ? '<span class="badge ok">on</span>' : '<span class="badge low">off</span>')}</td></tr>`).join('');
+    const matches = ti.matches.map((m) => `<tr><td class="nowrap muted small">${ago(m.ts)}</td><td class="wrap">${esc(m.title)}</td><td class="mono">${m.source_ip ? `<a class="link" href="#/ip?ip=${encodeURIComponent(m.source_ip)}">${esc(m.source_ip)}</a>` : '—'}</td>
+      <td>${m.incident_id ? `<a class="ref" href="#/incidents/${m.incident_id}">INC-${String(m.incident_id).padStart(4, '0')}</a>` : '—'}</td></tr>`).join('');
+    const counts = Object.entries(ti.indicators).map(([k, v]) => `<span class="ioc-chip">${esc(k)} <b>${Number(v).toLocaleString()}</b></span>`).join(' ');
+    const form = admin ? `<details class="card card-pad" style="margin-bottom:18px"><summary style="cursor:pointer"><b>Add a feed</b> <span class="muted small">AlienVault OTX, MISP, or any https list / CSV</span></summary>
+      <form data-form="intel-feed" style="margin-top:12px"><div class="row" style="flex-wrap:wrap">
+        <label class="fl"><span>Name</span><input type="text" name="name" required style="width:180px"></label>
+        <label class="fl"><span>Format</span><select name="format" data-change="feed-format">${[['plain', 'Plain list'], ['csv', 'CSV (first column)'], ['threatfox', 'ThreatFox JSON'], ['otx', 'AlienVault OTX'], ['misp', 'MISP attributes']].map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}</select></label>
+        <label class="fl"><span>Indicators</span><select name="kind">${['ip', 'cidr', 'domain', 'url', 'hash', 'mixed'].map((k) => `<option>${k}</option>`).join('')}</select></label>
+        <label class="fl" style="flex:1;min-width:260px"><span>URL (https)</span><input type="text" name="url" placeholder="https://…"></label>
+        <label class="fl"><span>API key</span><input type="password" name="api_key" autocomplete="off" style="width:200px" placeholder="OTX / MISP key"></label>
+        <label class="fl"><span>Confidence</span><input type="number" name="confidence" value="80" min="1" max="100" style="width:90px"></label>
+        <label class="fl"><span>Every (h)</span><input type="number" name="interval_hours" value="6" min="1" max="168" style="width:80px"></label>
+        <label class="fl"><span>Tags</span><input type="text" name="tags" style="width:140px" placeholder="c2, phishing"></label>
+        <button class="btn primary" style="align-self:flex-end">${icon('plus', 15)} Add feed</button></div>
+        <p class="muted small" id="feed-help" style="margin:6px 0 0">One indicator per line; lines starting with # are ignored.</p><div class="form-error"></div></form></details>` : '';
+    return `<section class="card card-pad" style="margin-bottom:18px"><h2>Threat-intel feeds</h2><p class="muted small" style="margin:3px 0 8px">Indicators from these feeds are checked against every event as it arrives (IPs, networks, domains, URLs, hashes). A match raises a threat-intel event that joins the incident. Indicators expire when a feed stops listing them.</p>${counts || '<span class="muted small">No indicators loaded yet — sync a feed.</span>'}</section>
+      ${form}<div class="card" style="margin-bottom:18px"><div class="table-scroll"><table><tr><th>Feed</th><th>Format</th><th class="num">Indicators</th><th>Synced</th><th></th></tr>${feeds}</table></div></div>
+      <div class="card"><div class="card-pad" style="padding-bottom:8px"><h2>Recent matches</h2></div>${matches ? `<div class="table-scroll"><table><tr><th>When</th><th>Match</th><th>Source</th><th>Incident</th></tr>${matches}</table></div>` : '<p class="muted small" style="padding:0 18px 18px">No feed indicator has matched an event yet.</p>'}</div>`;
+  }
+
+  // ───────────── AEGIS integrity tab ─────────────
+  const PIN_TONE = { trusted: 'ok', quarantined: 'critical', changed: 'high' };
+  function auditChainCard(ch, withButton = true) {
+    return `<section class="card card-pad chain-card ${ch.ok ? 'ok' : 'bad'}"><div class="section-head" style="margin:0"><div>
+      <h2>${icon(ch.ok ? 'check' : 'alert', 17)} Audit log ${ch.ok ? 'intact' : 'TAMPERED'}</h2>
+      <p class="muted small" style="margin:3px 0 0">${ch.ok ? `All ${Number(ch.verified_rows).toLocaleString()} entries verify against the HMAC chain${ch.anchor_ok ? ' and the external anchor' : ''}.`
+        : ch.broken_at ? `The chain breaks at entry #${ch.broken_at}: it was edited or deleted after it was written. ${esc(ch.anchor_note || '')}` : esc(ch.anchor_note || 'Verification failed.')}
+        Checked ${ago(ch.checked)}.</p></div>${withButton ? `<button type="button" class="btn" data-action="audit-verify">${icon('shield', 15)} Verify now</button>` : ''}</div></section>`;
+  }
+  async function aegisIntegrityTab(admin) {
+    const d = await api('/aegis/integrity');
+    const kinds = { mcp_tool: 'MCP tool', skill: 'Skill', memory: 'Memory' };
+    const bad = d.pins.filter((p) => p.status !== 'trusted');
+    const rows = d.pins.map((p) => `<tr${p.status === 'trusted' ? '' : ' class="row-alert"'}><td><span class="badge info">${esc(kinds[p.kind] || p.kind)}</span></td>
+      <td><b>${esc(p.name)}</b><div class="muted small mono">${esc(p.ref)} · ${esc(p.hash.slice(0, 12))}</div></td>
+      <td><span class="badge ${PIN_TONE[p.status] || ''}">${esc(p.status)}</span></td><td>${aegisMeter(p.score)}</td>
+      <td class="wrap small">${esc(p.detail)}${p.hits ? `<div class="muted">${esc(p.hits.replace(/,/g, ', '))}</div>` : ''}</td>
+      <td class="nowrap muted small">${ago(p.updated_at)}${p.approved_by ? `<div>by ${esc(p.approved_by)}</div>` : ''}</td>
+      <td>${admin && p.status !== 'trusted' ? `<button class="btn sm" data-action="pin-approve" data-kind="${esc(p.kind)}" data-ref="${esc(p.ref)}" data-label="${esc(p.name)}">${icon('check', 13)} Trust</button>` : ''}</td></tr>`).join('');
+    return `${auditChainCard(d.audit_chain)}
+      <section class="card card-pad" style="margin:18px 0"><div class="section-head" style="margin:0"><div><h2>Tool, skill and memory integrity</h2>
+        <p class="muted small" style="margin:3px 0 0">Every MCP tool definition, skill and saved memory is fingerprinted and scanned when it appears. Content with instructions aimed at the AI is quarantined, and anything changed outside CERBERUS (an MCP “rug pull”, a direct DB edit) is held until an admin trusts it again. Quarantined items are never offered to agents.</p></div>
+        ${admin ? `<button type="button" class="btn" data-action="pins-verify">${icon('retry', 15)} Re-check all</button>` : ''}</div>
+        ${bad.length ? `<div class="callout warn" style="margin-top:10px">${bad.length} item${bad.length === 1 ? ' is' : 's are'} held back from the AI.</div>` : ''}</section>
+      ${rows ? `<div class="card"><div class="table-scroll"><table><tr><th>Kind</th><th>Item</th><th>Status</th><th>Score</th><th>Detail</th><th>Updated</th><th></th></tr>${rows}</table></div></div>` : empty('Nothing pinned yet', 'Skills, memories and MCP tools are pinned the first time they are seen.', '', 'shield')}`;
+  }
+
+  // Approve-and-execute dialog for AI containment approvals.
+  function execDialog({ label, servers, cfg }) {
+    return new Promise((resolve) => {
+      const dl = document.createElement('dialog');
+      dl.className = 'modal';
+      const def = cfg.default_server || (servers.length === 1 ? servers[0] : '');
+      dl.innerHTML = `<form method="dialog"><h3>Approve and run?</h3><p class="mono">${esc(label)}</p>
+        <label class="fl"><span>Run on server</span><select name="server">${servers.length ? '' : '<option value="">No server allows changes</option>'}${servers.map((s) => `<option ${s === def ? 'selected' : ''}>${esc(s)}</option>`).join('')}</select></label>
+        <div class="row" style="margin-top:8px"><label class="fl"><span>Time limit</span><select name="ttl">${TTL_CHOICES.map(([v, t]) => `<option value="${v}">${v === '' ? `Default (${cfg.default_ttl_hours ? cfg.default_ttl_hours + 'h' : 'none'})` : t}</option>`).join('')}</select></label>
+          <label class="fl"><span>Then</span><select name="exp"><option value="">Default (${esc(EXPIRY_TEXT[cfg.on_expiry] || cfg.on_expiry)})</option><option value="rollback">Roll back</option><option value="review">Ask for review</option><option value="keep">Keep</option></select></label></div>
+        <label class="row small" style="gap:6px;margin-top:8px"><input type="checkbox" name="exec" checked ${servers.length ? '' : 'disabled'}> Run it now (otherwise only record the approval)</label>
+        <textarea name="note" placeholder="Optional note for the audit log" maxlength="1000"></textarea>
+        <div class="row end"><button type="button" class="btn" data-cancel>Cancel</button><button class="btn primary" value="yes">Approve</button></div></form>`;
+      document.body.appendChild(dl);
+      const f = $('form', dl);
+      $('[data-cancel]', dl).addEventListener('click', () => dl.close('no'));
+      f.addEventListener('submit', (e) => { e.preventDefault(); dl.close('yes'); });
+      dl.addEventListener('close', () => {
+        resolve(dl.returnValue === 'yes' ? { note: f.note.value.trim(), server: f.server.value, execute: f.exec.checked && !!f.server.value,
+          ttl_hours: f.ttl.value === '' ? null : Number(f.ttl.value), on_expiry: f.exp.value } : false);
+        dl.remove();
+      });
+      dl.showModal();
+    });
+  }
 
   views.dashboard = async () => {
     const d = await api('/dashboard');
@@ -4442,9 +4871,9 @@ Authorization: Bearer &lt;token&gt;
   };
 
   views.audit = async () => {
-    const rows = await api('/audit');
-    return page('Audit log', 'Sign-ins, configuration changes, AI queries, tool calls and approval decisions.', '',
-      `<div class="card"><div class="table-scroll"><table><tr><th>Time</th><th>Actor</th><th>Action</th><th>Detail</th></tr>
+    const [rows, chain] = await Promise.all([api('/audit'), api('/audit/verify').catch(() => null)]);
+    return page('Audit log', 'Sign-ins, configuration changes, AI queries, tool calls and approval decisions. Every entry is sealed into a tamper-evident HMAC chain.', '',
+      `${chain ? auditChainCard(chain) : ''}<div class="card" style="margin-top:18px"><div class="table-scroll"><table><tr><th>Time</th><th>Actor</th><th>Action</th><th>Detail</th></tr>
         ${rows.map((r) => `<tr><td class="nowrap">${fmtTime(r.ts)}</td><td class="nowrap">${esc(r.actor)}</td><td class="mono nowrap">${esc(r.action)}</td>
           <td class="wrap"><div class="logline" title="Click to expand">${esc(JSON.stringify(r.detail))}</div></td></tr>`).join('')}</table></div></div>`);
   };
@@ -4849,8 +5278,11 @@ Authorization: Bearer &lt;token&gt;
       const server = el.dataset.server || (row && row.querySelector('.act-server') ? row.querySelector('.act-server').value : '');
       el.disabled = true;
       try {
-        const r = await api(`/incidents/${el.dataset.id}/respond`, { method: 'POST', body: { action: el.dataset.act, server } });
-        toast(r.executable === false ? 'Recommendation recorded on the incident' : `Proposed on ${r.server} — approve it on Servers or Approvals`);
+        const ttlEl = row && row.querySelector('.act-ttl');
+        const body = { action: el.dataset.act, server };
+        if (ttlEl && ttlEl.value !== '') { body.ttl_hours = Number(ttlEl.value); if (body.ttl_hours === 0) body.on_expiry = 'keep'; }
+        const r = await api(`/incidents/${el.dataset.id}/respond`, { method: 'POST', body });
+        toast(r.executable === false ? 'Recommendation recorded on the incident' : `Proposed on ${r.server} — approve it on Servers or Approvals${r.containment_id ? ` · containment #${r.containment_id} will track the time limit` : ''}`);
         route({ soft: true });
       } catch (err) { toast(err.message); el.disabled = false; }
     },
@@ -4996,6 +5428,16 @@ Authorization: Bearer &lt;token&gt;
     },
     async decide(el) {
       const approve = el.dataset.decision === 'approved';
+      if (approve && el.dataset.exec) {
+        const rd = await api('/response').catch(() => ({ servers: [], config: { default_ttl_hours: 24, on_expiry: 'rollback', default_server: '' } }));
+        const oc = state.oncall && state.oncall.servers;
+        const opts = await execDialog({ label: el.dataset.label, servers: oc || rd.servers || [], cfg: rd.config });
+        if (!opts) return;
+        const r = await api(`/approvals/${el.dataset.id}/decision`, { method: 'POST', body: { decision: 'approved', note: opts.note, execute: opts.execute, server: opts.server,
+          ttl_hours: opts.ttl_hours, on_expiry: opts.on_expiry } });
+        toast(r.note, r.executed === false && opts.execute); route({ soft: true });
+        return;
+      }
       const answer = await confirmDialog({ title: approve ? 'Approve this request?' : 'Deny this request?', text: el.dataset.label,
         ok: approve ? 'Approve' : 'Deny', danger: !approve, note: true });
       if (!answer) return;
@@ -5243,7 +5685,9 @@ Authorization: Bearer &lt;token&gt;
     async 'harness-eval-run'(el) {
       el.disabled = true; el.classList.add('loading');
       try {
-        const r = await api(`/harness/evals/${el.dataset.id}/run`, { method: 'POST' });
+        let r = null;
+        await jobStream(`/harness/evals/${el.dataset.id}/run/stream`, {}, (ev) => { if (ev.type === 'final') r = ev.result; else if (ev.type === 'error') throw new Error(ev.error); });
+        if (!r) return;
         toast(r.passed ? `Eval PASSED (${r.score}%)` : `Eval FAILED (${r.score}%)`, !r.passed);
         route({ soft: true });
       } finally { el.disabled = false; el.classList.remove('loading'); }
@@ -5360,41 +5804,24 @@ Authorization: Bearer &lt;token&gt;
         <form data-form="council-interject" id="cl-interject" hidden class="row" style="gap:6px"><input type="text" name="text" placeholder="Interject as analyst mid-debate…" style="width:240px;height:32px;padding:4px 10px"><button class="btn sm">Interject</button></form>
         <span class="muted small mono" id="cl-id"></span></div>
         <div class="cm-feed" id="cl-feed" style="margin-top:12px"></div>`;
-      const resp = await fetch('/api/v1/council/sessions/stream', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
-      });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const reader = resp.body.getReader();
-      const dec = new TextDecoder();
-      let buf = '';
       let doneSess = null;
       let startedId = '';
       try {
-        while (true) {
-          const { value, done } = await reader.read();
-          if (done) break;
-          buf += dec.decode(value, { stream: true });
-          const parts = buf.split('\n\n');
-          buf = parts.pop() || '';
-          for (const chunk of parts) {
-            const line = chunk.trim();
-            if (!line.startsWith('data:')) continue;
-            const ev = JSON.parse(line.slice(5).trim());
-            if (ev.type === 'session_start') {
-              startedId = ev.session_id;
-              const idEl = $('#cl-id'); if (idEl) idEl.textContent = ev.session_id;
-              const ij = $('#cl-interject'); if (ij) { ij.hidden = false; ij.dataset.session = ev.session_id; }
-            } else if (ev.type === 'phase') {
-              const pEl = $('#cl-phase'); if (pEl) pEl.textContent = ev.label || ev.phase;
-            } else if (ev.type === 'message') {
-              const feed = $('#cl-feed'); if (feed) feed.insertAdjacentHTML('beforeend', councilMsgCard(ev));
-            } else if (ev.type === 'plan_ready' || ev.type === 'final') {
-              doneSess = ev.session;
-            } else if (ev.type === 'error') {
-              throw new Error(ev.error);
-            }
+        await jobStream('/council/sessions/stream', body, (ev) => {
+          if (ev.type === 'session_start') {
+            startedId = ev.session_id;
+            const idEl = $('#cl-id'); if (idEl) idEl.textContent = ev.session_id;
+            const ij = $('#cl-interject'); if (ij) { ij.hidden = false; ij.dataset.session = ev.session_id; }
+          } else if (ev.type === 'phase') {
+            const pEl = $('#cl-phase'); if (pEl) pEl.textContent = ev.label || ev.phase;
+          } else if (ev.type === 'message') {
+            const feed = $('#cl-feed'); if (feed) feed.insertAdjacentHTML('beforeend', councilMsgCard(ev));
+          } else if (ev.type === 'plan_ready' || ev.type === 'final') {
+            doneSess = ev.session;
+          } else if (ev.type === 'error') {
+            throw new Error(ev.error);
           }
-        }
+        });
       } catch (err) {
         if (startedId) {
           location.hash = `#/council/${encodeURIComponent(startedId)}`;
@@ -5429,29 +5856,11 @@ Authorization: Bearer &lt;token&gt;
         box.hidden = false;
         box.innerHTML = `<div class="live-trace-head"><span class="spinner"></span><b id="ce-phase">Executing approved Council plan via AI Harness…</b></div><div class="cm-feed" id="ce-feed" style="margin-top:12px"></div>`;
       }
-      const resp = await fetch(`/api/v1/council/sessions/${encodeURIComponent(sid)}/execute/stream`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ plan: { ...sess.final_plan, assignments: assigns }, tz_offset: -new Date().getTimezoneOffset() }),
+      await jobStream(`/council/sessions/${encodeURIComponent(sid)}/execute/stream`, { plan: { ...sess.final_plan, assignments: assigns }, tz_offset: -new Date().getTimezoneOffset() }, (ev) => {
+      if (ev.type === 'phase') { const p = $('#ce-phase'); if (p) p.textContent = ev.label || ev.phase; }
+      else if (ev.type === 'message') { const fd = $('#ce-feed'); if (fd) fd.insertAdjacentHTML('beforeend', councilMsgCard(ev)); }
+      else if (ev.type === 'error') throw new Error(ev.error);
       });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const reader = resp.body.getReader();
-      const dec = new TextDecoder();
-      let buf = '';
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buf += dec.decode(value, { stream: true });
-        const parts = buf.split('\n\n');
-        buf = parts.pop() || '';
-        for (const chunk of parts) {
-          const line = chunk.trim();
-          if (!line.startsWith('data:')) continue;
-          const ev = JSON.parse(line.slice(5).trim());
-          if (ev.type === 'phase') { const p = $('#ce-phase'); if (p) p.textContent = ev.label || ev.phase; }
-          else if (ev.type === 'message') { const fd = $('#ce-feed'); if (fd) fd.insertAdjacentHTML('beforeend', councilMsgCard(ev)); }
-          else if (ev.type === 'error') throw new Error(ev.error);
-        }
-      }
       toast(`Council session ${sid} completed`);
       route({ soft: true });
     },
@@ -5490,43 +5899,26 @@ Authorization: Bearer &lt;token&gt;
       box.hidden = false;
       box.innerHTML = `<div class="live-trace-head"><span class="spinner"></span><b id="sw-title">Spawning parallel swarm workers…</b><span class="spacer"></span><span class="muted small mono" id="sw-id"></span></div>
         <div class="cm-feed" id="sw-feed" style="margin-top:10px"></div>`;
-      const resp = await fetch('/api/v1/harness/swarm/stream', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
-      });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const reader = resp.body.getReader();
-      const dec = new TextDecoder();
-      let buf = '';
       let finalRun = null;
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buf += dec.decode(value, { stream: true });
-        const parts = buf.split('\n\n');
-        buf = parts.pop() || '';
-        for (const chunk of parts) {
-          const line = chunk.trim();
-          if (!line.startsWith('data:')) continue;
-          const ev = JSON.parse(line.slice(5).trim());
-          if (ev.type === 'swarm_start') {
-            const t = $('#sw-title'); if (t) t.textContent = `Swarm active — ${(ev.workers || []).length} parallel workers running…`;
-            const idEl = $('#sw-id'); if (idEl) idEl.textContent = ev.run_id;
-          } else if (ev.type === 'worker_done') {
-            const fd = $('#sw-feed');
-            if (fd) fd.insertAdjacentHTML('beforeend', councilMsgCard({
-              phase: 'execution', speaker_name: ev.label, speaker_role: 'member',
-              content: ev.reply, run_id: ev.sub_run_id, latency_ms: ev.latency_ms,
-              metadata: { grounding_score: ev.grounding_score, swarm: true },
-            }));
-          } else if (ev.type === 'synthesis') {
-            const t = $('#sw-title'); if (t) t.textContent = 'Swarm synthesis complete';
-          } else if (ev.type === 'final') {
-            finalRun = ev.run;
-          } else if (ev.type === 'error') {
-            throw new Error(ev.error);
-          }
-        }
+      await jobStream('/harness/swarm/stream', body, (ev) => {
+      if (ev.type === 'swarm_start') {
+        const t = $('#sw-title'); if (t) t.textContent = `Swarm active — ${(ev.workers || []).length} parallel workers running…`;
+        const idEl = $('#sw-id'); if (idEl) idEl.textContent = ev.run_id;
+      } else if (ev.type === 'worker_done') {
+        const fd = $('#sw-feed');
+        if (fd) fd.insertAdjacentHTML('beforeend', councilMsgCard({
+          phase: 'execution', speaker_name: ev.label, speaker_role: 'member',
+          content: ev.reply, run_id: ev.sub_run_id, latency_ms: ev.latency_ms,
+          metadata: { grounding_score: ev.grounding_score, swarm: true },
+        }));
+      } else if (ev.type === 'synthesis') {
+        const t = $('#sw-title'); if (t) t.textContent = 'Swarm synthesis complete';
+      } else if (ev.type === 'final') {
+        finalRun = ev.run;
+      } else if (ev.type === 'error') {
+        throw new Error(ev.error);
       }
+      });
       if (finalRun) {
         toast(`Swarm ${finalRun.id} completed (${finalRun.grounding_score}% grounded)`);
         location.hash = `#/harness/${encodeURIComponent(finalRun.id)}`;
@@ -5546,50 +5938,33 @@ Authorization: Bearer &lt;token&gt;
       box.hidden = false;
       box.innerHTML = `<div class="live-trace-head"><span class="spinner"></span><b id="lp-title">Starting Agent-in-Loop (Actor ↔ Critic)…</b><span class="spacer"></span><span class="muted small mono" id="lp-id"></span></div>
         <div class="cm-feed" id="lp-feed" style="margin-top:10px"></div>`;
-      const resp = await fetch('/api/v1/harness/loop/stream', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
-      });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const reader = resp.body.getReader();
-      const dec = new TextDecoder();
-      let buf = '';
       let finalRun = null;
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buf += dec.decode(value, { stream: true });
-        const parts = buf.split('\n\n');
-        buf = parts.pop() || '';
-        for (const chunk of parts) {
-          const line = chunk.trim();
-          if (!line.startsWith('data:')) continue;
-          const ev = JSON.parse(line.slice(5).trim());
-          if (ev.type === 'loop_start') {
-            const idEl = $('#lp-id'); if (idEl) idEl.textContent = ev.run_id;
-          } else if (ev.type === 'iteration_actor') {
-            const t = $('#lp-title'); if (t) t.textContent = `Iteration ${ev.iteration}: Actor finished — Critic evaluating…`;
-            const fd = $('#lp-feed');
-            if (fd) fd.insertAdjacentHTML('beforeend', councilMsgCard({
-              phase: 'execution', speaker_name: `Iteration ${ev.iteration} · Actor (${ev.agent_slug})`, speaker_role: 'member',
-              content: ev.reply, run_id: ev.sub_run_id, metadata: { grounding_score: ev.grounding_score },
-            }));
-          } else if (ev.type === 'iteration_critic') {
-            const t = $('#lp-title'); if (t) t.textContent = ev.passed ? `Iteration ${ev.iteration} PASSED (${ev.score}/100)` : `Iteration ${ev.iteration} scored ${ev.score}/100 — refining…`;
-            const fd = $('#lp-feed');
-            const gaps = (ev.gaps || []).map((g) => `- ${g}`).join('\n');
-            if (fd) fd.insertAdjacentHTML('beforeend', councilMsgCard({
-              phase: 'critic', speaker_name: `Iteration ${ev.iteration} · Critic Verifier`, speaker_role: 'member',
-              model_used: ev.model, latency_ms: ev.latency_ms,
-              content: `${ev.summary}${gaps ? `\n\n**Gaps:**\n${gaps}` : ''}`,
-              metadata: { score: ev.score, verdict: ev.verdict, passed: ev.passed },
-            }));
-          } else if (ev.type === 'final') {
-            finalRun = ev.run;
-          } else if (ev.type === 'error') {
-            throw new Error(ev.error);
-          }
-        }
+      await jobStream('/harness/loop/stream', body, (ev) => {
+      if (ev.type === 'loop_start') {
+        const idEl = $('#lp-id'); if (idEl) idEl.textContent = ev.run_id;
+      } else if (ev.type === 'iteration_actor') {
+        const t = $('#lp-title'); if (t) t.textContent = `Iteration ${ev.iteration}: Actor finished — Critic evaluating…`;
+        const fd = $('#lp-feed');
+        if (fd) fd.insertAdjacentHTML('beforeend', councilMsgCard({
+          phase: 'execution', speaker_name: `Iteration ${ev.iteration} · Actor (${ev.agent_slug})`, speaker_role: 'member',
+          content: ev.reply, run_id: ev.sub_run_id, metadata: { grounding_score: ev.grounding_score },
+        }));
+      } else if (ev.type === 'iteration_critic') {
+        const t = $('#lp-title'); if (t) t.textContent = ev.passed ? `Iteration ${ev.iteration} PASSED (${ev.score}/100)` : `Iteration ${ev.iteration} scored ${ev.score}/100 — refining…`;
+        const fd = $('#lp-feed');
+        const gaps = (ev.gaps || []).map((g) => `- ${g}`).join('\n');
+        if (fd) fd.insertAdjacentHTML('beforeend', councilMsgCard({
+          phase: 'critic', speaker_name: `Iteration ${ev.iteration} · Critic Verifier`, speaker_role: 'member',
+          model_used: ev.model, latency_ms: ev.latency_ms,
+          content: `${ev.summary}${gaps ? `\n\n**Gaps:**\n${gaps}` : ''}`,
+          metadata: { score: ev.score, verdict: ev.verdict, passed: ev.passed },
+        }));
+      } else if (ev.type === 'final') {
+        finalRun = ev.run;
+      } else if (ev.type === 'error') {
+        throw new Error(ev.error);
       }
+      });
       if (finalRun) {
         toast(`Agent-in-Loop ${finalRun.id} completed`);
         location.hash = `#/harness/${encodeURIComponent(finalRun.id)}`;
@@ -5731,45 +6106,28 @@ Authorization: Bearer &lt;token&gt;
         <form data-form="harness-guide" id="lt-guide" hidden class="row" style="gap:6px"><input type="text" name="guidance" placeholder="Steer agent mid-flight…" style="width:240px;height:32px;padding:4px 10px"><button class="btn sm">Steer</button></form>
         <button type="button" class="btn sm danger" id="lt-cancel" hidden data-action="harness-cancel" data-run="">Cancel</button></div>
         <div class="wf-list" id="lt-steps" style="margin-top:10px;border:1px solid var(--line);border-radius:8px"></div>`;
-      const resp = await fetch('/api/v1/harness/runs/stream', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
-      });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const reader = resp.body.getReader();
-      const dec = new TextDecoder();
-      let buf = '';
       let finalRun = null;
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buf += dec.decode(value, { stream: true });
-        const parts = buf.split('\n\n');
-        buf = parts.pop() || '';
-        for (const chunk of parts) {
-          const line = chunk.trim();
-          if (!line.startsWith('data:')) continue;
-          const ev = JSON.parse(line.slice(5).trim());
-          if (ev.type === 'run_start') {
-            activeRunId = ev.run_id;
-            const t = $('#lt-title'); if (t) t.textContent = `Streaming ${ev.run_id} (${ev.agent} · ${ev.model})`;
-            const g = $('#lt-guide'); if (g) { g.hidden = false; g.dataset.run = activeRunId; }
-            const c = $('#lt-cancel'); if (c) { c.hidden = false; c.dataset.run = activeRunId; }
-          } else if (ev.type === 'step') {
-            const list = $('#lt-steps');
-            if (list) {
-              const tone = ev.status === 'blocked' || ev.status === 'error' ? 'critical' : (STEP_TONE[ev.kind] || '');
-              list.insertAdjacentHTML('beforeend', `<div class="wf-step ${ev.status === 'blocked' ? 'wf-blocked' : ''}"><div style="display:grid;grid-template-columns:40px 104px 1fr 80px 76px;gap:10px;align-items:center;padding:9px 14px">
-                <span class="wf-seq">#${ev.seq}</span><span class="badge ${tone}">${esc(ev.kind)}</span><b class="wf-name">${esc(ev.name)}</b>
-                <span class="badge ${ev.status === 'ok' ? 'ok' : ev.status === 'blocked' ? 'critical' : 'medium'}">${esc(ev.status)}</span>
-                <span class="wf-ms mono">${ev.latency_ms ? `${ev.latency_ms} ms` : '—'}</span></div></div>`);
-            }
-          } else if (ev.type === 'final') {
-            finalRun = ev.run;
-          } else if (ev.type === 'error') {
-            throw new Error(ev.error);
-          }
+      await jobStream('/harness/runs/stream', body, (ev) => {
+      if (ev.type === 'run_start') {
+        activeRunId = ev.run_id;
+        const t = $('#lt-title'); if (t) t.textContent = `Streaming ${ev.run_id} (${ev.agent} · ${ev.model})`;
+        const g = $('#lt-guide'); if (g) { g.hidden = false; g.dataset.run = activeRunId; }
+        const c = $('#lt-cancel'); if (c) { c.hidden = false; c.dataset.run = activeRunId; }
+      } else if (ev.type === 'step') {
+        const list = $('#lt-steps');
+        if (list) {
+          const tone = ev.status === 'blocked' || ev.status === 'error' ? 'critical' : (STEP_TONE[ev.kind] || '');
+          list.insertAdjacentHTML('beforeend', `<div class="wf-step ${ev.status === 'blocked' ? 'wf-blocked' : ''}"><div style="display:grid;grid-template-columns:40px 104px 1fr 80px 76px;gap:10px;align-items:center;padding:9px 14px">
+            <span class="wf-seq">#${ev.seq}</span><span class="badge ${tone}">${esc(ev.kind)}</span><b class="wf-name">${esc(ev.name)}</b>
+            <span class="badge ${ev.status === 'ok' ? 'ok' : ev.status === 'blocked' ? 'critical' : 'medium'}">${esc(ev.status)}</span>
+            <span class="wf-ms mono">${ev.latency_ms ? `${ev.latency_ms} ms` : '—'}</span></div></div>`);
         }
+      } else if (ev.type === 'final') {
+        finalRun = ev.run;
+      } else if (ev.type === 'error') {
+        throw new Error(ev.error);
       }
+      });
       if (finalRun) {
         toast(`Run ${finalRun.id} ${finalRun.status} (${finalRun.grounding_score}% grounded)`);
         location.hash = `#/harness/${encodeURIComponent(finalRun.id)}`;
@@ -5783,14 +6141,27 @@ Authorization: Bearer &lt;token&gt;
       toast('Guidance injected for next step');
     },
     async 'harness-resume'(f) {
-      const r = await api(`/harness/runs/${encodeURIComponent(f.dataset.run)}/resume`, { method: 'POST', body: { guidance: f.guidance.value.trim() } });
-      toast(`Run ${r.id} resumed (${r.status})`);
+      const btn = f.querySelector('button'); if (btn) { btn.disabled = true; btn.classList.add('loading'); }
+      toast(`Resuming ${f.dataset.run}…`);
+      let r = null;
+      try {
+        await jobStream(`/harness/runs/${encodeURIComponent(f.dataset.run)}/resume/stream`, { guidance: f.guidance.value.trim() }, (ev) => {
+          if (ev.type === 'final') r = ev.run; else if (ev.type === 'error') throw new Error(ev.error);
+        });
+      } finally { if (btn) { btn.disabled = false; btn.classList.remove('loading'); } }
+      if (r) toast(`Run ${r.id} ${r.status}`);
       route({ soft: true });
     },
     async 'harness-pipeline'(f) {
-      const r = await api(`/harness/pipelines/${encodeURIComponent(f.dataset.slug)}/run`, { method: 'POST', body: {
-        prompt: f.prompt.value.trim(), tz_offset: -new Date().getTimezoneOffset(),
-      } });
+      const btn = f.querySelector('button'); if (btn) { btn.disabled = true; btn.classList.add('loading'); }
+      toast('DAG pipeline running in the background…');
+      let r = null;
+      try {
+        await jobStream(`/harness/pipelines/${encodeURIComponent(f.dataset.slug)}/run/stream`, {
+          prompt: f.prompt.value.trim(), tz_offset: -new Date().getTimezoneOffset(),
+        }, (ev) => { if (ev.type === 'final') r = ev.run; else if (ev.type === 'error') throw new Error(ev.error); });
+      } finally { if (btn) { btn.disabled = false; btn.classList.remove('loading'); } }
+      if (!r) return;
       toast(`Pipeline completed (${r.id})`);
       location.hash = `#/harness/${encodeURIComponent(r.id)}`;
     },
@@ -5869,6 +6240,8 @@ Authorization: Bearer &lt;token&gt;
       if (f.source.value) p.set('source', f.source.value);
       if (f.min.value !== '1') p.set('min', f.min.value);
       if (f.range.value === '7d') p.set('range', '7d');
+      if (f.ip && f.ip.value) p.set('ip', f.ip.value);
+      if (f.asset && f.asset.value) p.set('asset', f.asset.value);
       const next = `#/events${p.toString() ? `?${p}` : ''}`;
       if (location.hash === next) route(); else location.hash = next;
     },
@@ -6047,6 +6420,270 @@ Authorization: Bearer &lt;token&gt;
     const row = e.target.closest('[data-href]');
     if (row && !e.target.closest('a, button') && !String(getSelection())) location.hash = row.dataset.href;
   });
+  // ───────────── Handlers for response, detection, integrity, handover and on-call ─────────────
+  Object.assign(actions, {
+    async 'cont-undo'(el) {
+      if (!await confirmDialog({ title: 'Undo this containment now?', text: `${el.dataset.label} will be reversed on the server right away.`, ok: 'Undo now', danger: true })) return;
+      try { await api(`/response/containments/${el.dataset.id}/undo`, { method: 'POST' }); toast('Rolling back. The undo command is running.'); }
+      catch (err) { toast(err.message, true); }
+      route({ soft: true });
+    },
+    async 'cont-extend'(el) {
+      const h = Number(el.dataset.hours);
+      try { await api(`/response/containments/${el.dataset.id}/extend`, { method: 'POST', body: { hours: h } }); toast(h ? `Extended by ${h}h` : 'Kept with no time limit'); }
+      catch (err) { toast(err.message, true); }
+      route({ soft: true });
+    },
+    async 'pb-status'(el) {
+      await api(`/response/playbooks/${el.dataset.id}`, { method: 'PUT', body: { status: el.dataset.status } });
+      toast(el.dataset.status === 'approved' ? 'Playbook approved. It is now offered on matching incidents.' : 'Playbook disabled');
+      route({ soft: true });
+    },
+    async 'pb-edit'(el) {
+      const p = ((state.responseData || {}).playbooks || []).find((x) => String(x.id) === el.dataset.id);
+      if (!p) return;
+      const dl = document.createElement('dialog');
+      dl.className = 'modal wide';
+      dl.innerHTML = `<form method="dialog"><h3>Edit playbook</h3>
+        <label class="fl"><span>Name</span><input type="text" name="name" value="${esc(p.name)}" maxlength="120"></label>
+        <label class="fl"><span>Match keywords (incident title)</span><input type="text" name="keywords" value="${esc((p.match.keywords || []).join(', '))}"></label>
+        <label class="fl"><span>Steps — one per line. <code>[block_ip] text</code> for an action, <code>$ command  # text</code> for a read-only check, anything else is a note.</span>
+          <textarea name="steps" rows="9" class="mono">${esc(stepsToText(p.steps))}</textarea></label>
+        <p class="muted small">Commands that are not read-only are kept as manual notes, never run.</p>
+        <div class="row end"><button type="button" class="btn" data-cancel>Cancel</button><button class="btn primary" value="yes">Save</button></div></form>`;
+      document.body.appendChild(dl);
+      const f = $('form', dl);
+      $('[data-cancel]', dl).addEventListener('click', () => dl.close('no'));
+      f.addEventListener('submit', (e) => { e.preventDefault(); dl.close('yes'); });
+      dl.addEventListener('close', async () => {
+        const ok = dl.returnValue === 'yes';
+        const body = { name: f.name.value.trim(), keywords: f.keywords.value, steps: textToSteps(f.steps.value) };
+        dl.remove();
+        if (!ok) return;
+        try { const r = await api(`/response/playbooks/${p.id}`, { method: 'PUT', body }); toast(`Saved · ${r.steps.length} steps`); route({ soft: true }); }
+        catch (err) { toast(err.message, true); }
+      });
+      dl.showModal();
+    },
+    async 'pb-delete'(el) {
+      if (!await confirmDialog({ title: 'Delete this playbook?', text: el.dataset.label, ok: 'Delete', danger: true })) return;
+      await api(`/response/playbooks/${el.dataset.id}`, { method: 'DELETE' }); toast('Playbook deleted'); route({ soft: true });
+    },
+    async 'pb-learn'(el) {
+      try { const r = await api(`/response/playbooks/learn/${el.dataset.id}`, { method: 'POST' });
+        toast(r.reinforced ? 'A matching playbook already existed; it was reinforced' : 'Draft playbook created. Review it under Response › Learned playbooks.'); }
+      catch (err) { toast(err.message, true); }
+    },
+    async 'pb-run'(el) {
+      const box = el.closest('.pb-run-box');
+      const server = box && $('.act-server', box) ? $('.act-server', box).value : '';
+      if (!await confirmDialog({ title: 'Run the whole playbook?', text: 'Each step is proposed only after the previous one has finished, and every step still needs an admin approval.', ok: 'Start' })) return;
+      try { const r = await api(`/incidents/${el.dataset.id}/playbook/run`, { method: 'POST', body: { server } }); toast(`Approval chain #${r.id} started on ${r.server}`); }
+      catch (err) { toast(err.message, true); }
+      route({ soft: true });
+    },
+    async 'pb-run-cancel'(el) {
+      if (!await confirmDialog({ title: 'Cancel this approval chain?', text: 'Steps already run are not undone; the remaining steps are not proposed.', ok: 'Cancel chain', danger: true })) return;
+      await api(`/response/playbook-runs/${el.dataset.id}/cancel`, { method: 'POST' }); toast('Chain cancelled'); route({ soft: true });
+    },
+    async 'ticket-create'(el) {
+      el.disabled = true;
+      try { const r = await api(`/incidents/${el.dataset.id}/ticket`, { method: 'POST', body: { provider: el.dataset.provider } }); toast(`Ticket ${r.external_key || ''} created`); route({ soft: true }); }
+      catch (err) { toast(err.message, true); el.disabled = false; }
+    },
+    async 'tickets-sync'(el) {
+      el.disabled = true;
+      try { const r = await api('/tickets/sync', { method: 'POST' }); toast(`Ticket sync done · ${r.changed || 0} changed${(r.errors || []).length ? ` · ${r.errors.length} error(s)` : ''}`, !!(r.errors || []).length); route({ soft: true }); }
+      catch (err) { toast(err.message, true); } finally { el.disabled = false; }
+    },
+    async 'detect-run'(el) {
+      el.disabled = true; const was = el.innerHTML; el.innerHTML = '<span class="spinner"></span> Running';
+      try { const r = await api('/detect/run', { method: 'POST' }); toast(`Rules: ${r.sigma.matches || 0} new match(es) · UEBA: ${Object.values((r.ueba || {}).findings || {}).reduce((a, b) => a + b, 0)} finding(s)`); route({ soft: true }); }
+      catch (err) { toast(err.message, true); } finally { el.disabled = false; el.innerHTML = was; }
+    },
+    async 'rule-delete'(el) {
+      if (!await confirmDialog({ title: 'Delete this rule?', text: el.dataset.label, ok: 'Delete', danger: true })) return;
+      await api(`/detect/rules/${el.dataset.id}`, { method: 'DELETE' }); toast('Rule deleted'); route({ soft: true });
+    },
+    async 'rule-fieldmap'(el) {
+      const cur = JSON.parse(el.dataset.map || '{}');
+      const a = await confirmDialog({ title: 'Map rule fields', text: 'Map fields the rule uses to CERBERUS event fields, as rule_field=event_field pairs separated by commas (e.g. CommandLine=message, User=username). Leave empty to clear.',
+        ok: 'Save and re-test', input: Object.entries(cur).map(([k, v]) => `${k}=${v}`).join(', ') });
+      if (!a) return;
+      const map = Object.fromEntries(a.value.split(',').map((p) => p.split('=').map((x) => x.trim())).filter((p) => p.length === 2 && p[0] && p[1]));
+      try { await api(`/detect/rules/${el.dataset.id}`, { method: 'PUT', body: { field_map: map } }); toast('Field map saved; rule re-tested'); route({ soft: true }); }
+      catch (err) { toast(err.message, true); }
+    },
+    async 'rule-adapt'(el) {
+      el.disabled = true; const was = el.innerHTML; el.innerHTML = '<span class="spinner"></span>';
+      try { const r = await api(`/detect/rules/${el.dataset.id}/adapt`, { method: 'POST' }); toast(`AI mapped ${Object.keys(r.field_map || {}).length} field(s); ${r.backtest ? `${r.backtest.matches} backtest match(es)` : 're-tested'}`); route({ soft: true }); }
+      catch (err) { toast(err.message, true); } finally { el.disabled = false; el.innerHTML = was; }
+    },
+    async 'ueba-profile'(el) {
+      const p = await api(`/ueba/profile/${encodeURIComponent(el.dataset.user)}`);
+      const max = Math.max(1, ...p.hours);
+      const dl = document.createElement('dialog');
+      dl.className = 'modal wide';
+      dl.innerHTML = `<form method="dialog"><h3>Baseline for <span class="mono">${esc(p.username)}</span></h3><p class="muted small">${p.logins} successful logins in the baseline window (hours in UTC).</p>
+        <div class="hour-bars">${p.hours.map((n, h) => `<div title="${h}:00 — ${n} login(s)"><i style="height:${Math.round(100 * n / max)}%"></i><small>${h % 6 === 0 ? h : ''}</small></div>`).join('')}</div>
+        <div class="row" style="gap:18px;align-items:flex-start;margin-top:12px"><div><b class="small">Countries</b><div>${(p.countries || []).map((c) => `<span class="ioc-chip">${esc(Array.isArray(c) ? `${c[0]} · ${c[1]}` : c)}</span>`).join(' ') || '<span class="muted small">none known</span>'}</div></div>
+          <div><b class="small">Addresses</b><div>${(p.addresses || []).slice(0, 12).map((a) => `<span class="ioc-chip mono">${esc(Array.isArray(a) ? `${a[0]} · ${a[1]}` : a)}</span>`).join(' ')}</div></div></div>
+        <div class="row end"><button class="btn" value="ok">Close</button></div></form>`;
+      document.body.appendChild(dl);
+      dl.addEventListener('close', () => dl.remove());
+      dl.showModal();
+    },
+    async 'feed-sync'(el) {
+      el.disabled = true; const was = el.innerHTML; el.innerHTML = '<span class="spinner"></span> Syncing';
+      try {
+        let res = null;
+        await jobStream(`/intel/feeds/${el.dataset.id}/sync`, {}, (ev) => { if (ev.type === 'final') res = ev.result; else if (ev.type === 'error') throw new Error(ev.error); });
+        if (res && res.error) toast(res.error, true); else toast(`Feed synced · ${(res && res.count || 0).toLocaleString()} indicators`);
+        route({ soft: true });
+      } catch (err) { toast(err.message, true); } finally { el.disabled = false; el.innerHTML = was; }
+    },
+    async 'feed-delete'(el) {
+      if (!await confirmDialog({ title: 'Delete this feed?', text: `${el.dataset.label} and its indicators will be removed.`, ok: 'Delete', danger: true })) return;
+      await api(`/intel/feeds/${el.dataset.id}`, { method: 'DELETE' }); toast('Feed deleted'); route({ soft: true });
+    },
+    async 'pin-approve'(el) {
+      if (!await confirmDialog({ title: `Trust “${el.dataset.label}” again?`, text: 'Only do this after reading the current content. Once trusted, the AI can use it.', ok: 'Trust it' })) return;
+      await api('/aegis/integrity/approve', { method: 'POST', body: { kind: el.dataset.kind, ref: el.dataset.ref } }); toast('Trusted'); route({ soft: true });
+    },
+    async 'pins-verify'(el) {
+      el.disabled = true;
+      try { const r = await api('/aegis/integrity/verify', { method: 'POST' }); toast(r.drifted ? `${r.drifted} item(s) changed outside CERBERUS and were quarantined` : 'Everything matches its trusted fingerprint', !!r.drifted); route({ soft: true }); }
+      finally { el.disabled = false; }
+    },
+    async 'audit-verify'(el) {
+      el.disabled = true;
+      try { const r = await api('/audit/verify'); toast(r.ok ? `Audit chain intact · ${r.verified_rows} entries verified` : 'Audit chain broken! A finding was raised.', !r.ok); route({ soft: true }); }
+      finally { el.disabled = false; }
+    },
+    async 'handover-narrate'(el) {
+      const out = $('#handover-ai');
+      el.disabled = true; const was = el.innerHTML; el.innerHTML = '<span class="spinner"></span> Writing';
+      out.innerHTML = '<div class="card card-pad"><span class="spinner"></span> The AI is reading the shift…</div>';
+      try {
+        await jobStream('/handover/narrate/stream', { hours: Number(el.dataset.hours) }, (ev) => {
+          if (ev.type === 'final') out.innerHTML = `<div class="card card-pad ai-narr"><div class="section-head" style="margin:0 0 6px"><h2>${icon('spark', 16)} AI summary</h2><button class="btn sm ghost" data-action="copy-text" data-text="${esc(ev.text)}">${icon('copy', 13)} Copy</button></div>${md(ev.text)}</div>`;
+          else if (ev.type === 'error') throw new Error(ev.error);
+        });
+      } catch (err) { out.innerHTML = `<div class="callout warn">${esc(err.message)}</div>`; } finally { el.disabled = false; el.innerHTML = was; }
+    },
+    async 'handover-post'(el) {
+      const a = await confirmDialog({ title: 'Post the handover to chat?', text: 'Sends this report to every enabled ChatOps channel.', ok: 'Post' });
+      if (!a) return;
+      try { const r = await api('/handover/post', { method: 'POST', body: { hours: Number(el.dataset.hours), ai: !!$('#handover-ai .ai-narr') } }); toast(r.sent ? `Posted to ${r.sent} channel(s)` : (r.note || 'No ChatOps channel is enabled'), !r.sent); }
+      catch (err) { toast(err.message, true); }
+    },
+    async 'oc-status'(el) {
+      let reason = '';
+      if (el.dataset.status === 'resolved') {
+        const a = await confirmDialog({ title: 'Resolve this incident?', text: 'Add a short reason (optional).', ok: 'Resolve', note: true });
+        if (!a) return; reason = a.note;
+      }
+      await api(`/incidents/${el.dataset.id}`, { method: 'PATCH', body: { status: el.dataset.status, reason } });
+      toast(el.dataset.status === 'resolved' ? 'Resolved' : 'Acknowledged'); route({ soft: true });
+    },
+    'nl-edit'() {
+      const r = state.nlResult; const f = $('[data-form=events-filter]');
+      if (!r || !f) return;
+      f.q.value = r.filters.q || '';
+      if (r.filters.source) f.source.value = r.filters.source;
+      const sev = r.filters.min_severity || 1;
+      f.min.value = sev >= 9 ? '9' : sev >= 7 ? '7' : sev >= 4 ? '4' : '1';
+      f.q.focus();
+    },
+  });
+
+  Object.assign(forms, {
+    async 'response-config'(f) {
+      const body = { default_ttl_hours: Number(f.default_ttl_hours.value), on_expiry: f.on_expiry.value, default_server: f.default_server.value };
+      ['learn_playbooks', 'ai_refine_playbooks', 'chat_approvals'].forEach((k) => { body[k] = f[k].checked; });
+      await api('/response/config', { method: 'PUT', body }); toast('Response settings saved'); route({ soft: true });
+    },
+    async 'ticketing-config'(f) {
+      const body = {};
+      ['jira_url', 'jira_email', 'jira_project', 'jira_issue_type', 'snow_url', 'snow_user', 'github_repo'].forEach((k) => { body[k] = f[k].value.trim(); });
+      ['jira_token', 'snow_password', 'github_token'].forEach((k) => { if (f[k].value.trim()) body[k] = f[k].value.trim(); });
+      ['close_incident_on_ticket_close', 'close_ticket_on_incident_resolve'].forEach((k) => { body[k] = f[k].checked; });
+      const r = await api('/tickets/config', { method: 'PUT', body });
+      toast(`Ticketing saved · ${(r.providers || []).join(', ') || 'nothing connected'}`); route({ soft: true });
+    },
+    async 'detect-import'(f, submitter) {
+      const out = $('#detect-bt-out');
+      const text = f.text.value; const url = f.url.value.trim();
+      if (submitter && submitter.value === 'test') {
+        if (!text.trim()) throw new Error('Paste a rule to backtest (URL imports are backtested on import).');
+        const b = await api('/detect/rules/backtest', { method: 'POST', body: { text } });
+        out.innerHTML = backtestHtml(b);
+        return;
+      }
+      const r = await api('/detect/rules/import', { method: 'POST', body: { text, url, enable: f.enable.checked } });
+      out.innerHTML = `<div class="callout info">Imported ${r.imported.length} rule(s): ${r.imported.map((x) => `<b>${esc(x.name)}</b>${x.updated ? ' (updated)' : ''} — ${x.backtest ? `${x.backtest.matches} historical match(es), ~${x.backtest.per_day ?? '—'}/day` : 'not tested'}`).join('; ')}</div>`;
+      f.text.value = ''; f.url.value = '';
+      setTimeout(() => route({ soft: true }), 1800);
+    },
+    async 'ueba-config'(f) {
+      const body = { enabled: f.enabled.checked, geo_lookup: f.geo_lookup.checked };
+      ['baseline_days', 'min_logins', 'rare_hour_pct', 'spike_z', 'travel_kmh', 'bruteforce_failures'].forEach((k) => { body[k] = Number(f[k].value); });
+      await api('/ueba/config', { method: 'PUT', body }); toast('UEBA settings saved'); route({ soft: true });
+    },
+    async 'intel-feed'(f) {
+      const body = { name: f.name.value.trim(), format: f.format.value, kind: f.kind.value, url: f.url.value.trim(), api_key: f.api_key.value.trim(),
+        confidence: Number(f.confidence.value), interval_hours: Number(f.interval_hours.value), tags: f.tags.value.trim() };
+      const r = await api('/intel/feeds', { method: 'POST', body });
+      toast(`Feed “${r.name}” added. Syncing…`);
+      f.reset();
+      route({ soft: true });
+    },
+    async 'handover-config'(f) {
+      await api('/handover/config', { method: 'PUT', body: { auto_post: f.auto_post.checked, ai_narrative: f.ai_narrative.checked, shift_hours_utc: f.shift_hours_utc.value, window_hours: Number(f.window_hours.value) } });
+      toast('Handover settings saved'); route({ soft: true });
+    },
+    async 'events-ask'(f) {
+      const out = $('#nl-out');
+      const q = f.question.value.trim();
+      if (!q) return;
+      out.innerHTML = '<div class="muted small"><span class="spinner"></span> Translating…</div>';
+      const r = await api('/events/translate', { method: 'POST', body: { question: q, use_ai: f.use_ai.checked } });
+      state.nlResult = r;
+      const p = new URLSearchParams();
+      const fl = r.filters;
+      if (fl.q) p.set('q', fl.q);
+      if (fl.source) p.set('source', fl.source);
+      if (fl.min_severity) p.set('min', String(fl.min_severity >= 9 ? 9 : fl.min_severity >= 7 ? 7 : fl.min_severity >= 4 ? 4 : 1));
+      if (fl.source_ip) p.set('ip', fl.source_ip);
+      if (fl.asset) p.set('asset', fl.asset);
+      if (r.start) p.set('start', r.start);
+      out.innerHTML = `<div class="nl-preview"><div><span class="muted small">CERBERUS will search for</span><div class="nl-desc">${esc(r.description)}</div>
+          <div class="muted small" style="margin-top:4px">${r.preview_count.toLocaleString()} matching event(s) · translated by ${esc(r.method === 'ai' ? 'the AI (checked against an allow-list)' : 'rules')}${r.note ? ` · ${esc(r.note)}` : ''}</div>
+          <details style="margin-top:6px"><summary class="muted small" style="cursor:pointer">LogQL equivalent</summary><div class="row" style="margin-top:4px"><code class="mono small" style="flex:1;word-break:break-all">${esc(r.logql)}</code><button type="button" class="btn sm ghost" data-action="copy-text" data-text="${esc(r.logql)}">${icon('copy', 13)}</button></div></details></div>
+        <div class="row" style="gap:6px"><a class="btn primary" href="#/events?${p}">${icon('search', 15)} Run</a><button type="button" class="btn ghost" data-action="nl-edit">Edit filter</button></div></div>`;
+    },
+  });
+
+  Object.assign(changes, {
+    async 'rule-toggle'(el) { await api(`/detect/rules/${el.dataset.id}`, { method: 'PUT', body: { enabled: el.checked } }); toast(el.checked ? 'Rule live' : 'Rule paused'); },
+    async 'feed-toggle'(el) { await api(`/intel/feeds/${el.dataset.id}`, { method: 'PUT', body: { enabled: el.checked } }); toast(el.checked ? 'Feed on' : 'Feed off'); },
+    'feed-format'(el) {
+      const help = { plain: 'One indicator per line; lines starting with # are ignored.', csv: 'The first column of each row is read as the indicator.', threatfox: 'ThreatFox JSON export (IOC values and types are detected).',
+        otx: 'Leave the URL empty for your OTX subscribed pulses; the API key is required.', misp: 'URL of /attributes/restSearch on your MISP; the API key is your MISP auth key.' };
+      $('#feed-help').textContent = help[el.value] || '';
+    },
+    async 'pb-auto'(el) { await api(`/response/playbooks/${el.dataset.id}`, { method: 'PUT', body: { auto_propose: el.checked } }); toast(el.checked ? 'Will auto-propose the first step on new matching incidents' : 'Auto-propose off'); },
+    async 'pb-server'(el) { await api(`/response/playbooks/${el.dataset.id}`, { method: 'PUT', body: { default_server: el.value } }); toast('Default server saved'); },
+    'handover-hours'(el) { location.hash = `#/handover?hours=${el.value}`; },
+  });
+  function backtestHtml(b) {
+    const cov = (b.coverage || []).map((c) => `<span class="ioc-chip ${c.how === 'text' || c.how === 'missing' ? 'warn' : ''}">${esc(c.field)} → ${esc(c.resolved || 'free text')} <small>(${esc(c.how)})</small></span>`).join(' ');
+    const sample = (b.sample || []).slice(0, 8).map((s) => `<tr><td class="nowrap muted small">${ago(s.ts)}</td><td class="wrap">${esc(s.title)}</td><td class="mono">${esc(s.source_ip || '')}</td><td><span class="badge">${esc(s.source || '')}</span></td></tr>`).join('');
+    const tone = !b.matches ? 'info' : b.per_day > 50 ? 'warn' : 'info';
+    return `<div class="callout ${tone}"><b>${b.matches.toLocaleString()}</b> of ${b.tested.toLocaleString()} stored events match (~<b>${b.per_day ?? '—'}</b>/day, ${b.ms} ms).${b.per_day > 50 ? ' This rule would be noisy — consider a filter.' : !b.matches ? ' No historical matches: fine for rare attacks, but check the field mapping below.' : ''}
+      <div style="margin-top:6px">${cov}</div></div>${sample ? `<div class="card" style="margin-top:8px"><div class="table-scroll"><table><tr><th>When</th><th>Event</th><th>Source IP</th><th>Source</th></tr>${sample}</table></div></div>` : ''}`;
+  }
+
   document.addEventListener('submit', (e) => {
     const form = e.target.closest('[data-form]');
     if (!form) return;
@@ -6228,7 +6865,7 @@ Authorization: Bearer &lt;token&gt;
     });
   }
 
-  const AUTO_REFRESH = new Set(['dashboard', 'overview', 'watch', 'forecast', 'queue', 'incidents', 'incidents/detail', 'events', 'infrastructure', 'assets', 'approvals', 'audit']);
+  const AUTO_REFRESH = new Set(['dashboard', 'overview', 'watch', 'forecast', 'queue', 'incidents', 'incidents/detail', 'events', 'infrastructure', 'assets', 'approvals', 'audit', 'oncall', 'response']);
   async function refreshUser() { const s = await api('/auth/state'); if (s.user) state.user = s.user; }
   setInterval(() => {
     if (!state.user || document.hidden || state.investigating) return;

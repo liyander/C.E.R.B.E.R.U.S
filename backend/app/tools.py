@@ -359,6 +359,12 @@ def _propose(conn, a, actor):
         "VALUES (?, ?, ?, ?, ?, ?, ?)",
         (incident_id, action, target, store.text(a.get("rationale"), 2000), f"ai (asked by {actor})",
          now(), expires))
+    try:
+        from . import respond
+        respond.chat_pending(conn, "approval", cur.lastrowid, f"AI requests: {action} {target}",
+                             f"Incident INC-{int(incident_id):04d}\nRationale: {store.text(a.get('rationale'), 600)}\nRequested by the AI analyst for {actor}", 8)
+    except Exception:  # noqa: BLE001
+        pass
     return {"approval_id": cur.lastrowid, "status": "pending",
             "note": "Queued for Enforcer approval. Nothing has been executed."}
 
