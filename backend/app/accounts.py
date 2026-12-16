@@ -160,6 +160,13 @@ def auth_setup(body: SetupBody, request: Request, response: Response):
 
 @router.post("/auth/login")
 def auth_login(body: LoginBody, request: Request, response: Response):
+    from . import aegis
+    ht = aegis.check_text_for_honeytokens(f"{body.username} {body.password}")
+    if ht:
+        cfg = aegis.cached_config()
+        aegis.record_hit(ht, ip=aegis.client_ip(request, cfg), ua=request.headers.get("user-agent", ""),
+                         method="POST", path="/api/v1/auth/login", where="login_honeytoken")
+        raise HTTPException(401, "Wrong username or password")
     with db() as conn:
         user = auth.verify_login(conn, body.username.strip(), body.password, client_ip(request))
         if not user:

@@ -10,11 +10,11 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import Body, Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import accounts, ai, alerting, apps, auth, council, dashboard, demo, detections, grafana, harness, insights, intel, incident_ops, openappsec, patches, predict, remote, reports, response, soc_studio, timeline, triage, mailer, store, tools, watch, wazuh
+from . import accounts, aegis, ai, alerting, apps, auth, council, dashboard, demo, detections, grafana, harness, insights, intel, incident_ops, openappsec, patches, predict, remote, reports, response, soc_studio, timeline, triage, mailer, store, tools, watch, wazuh
 from .db import DATA_DIR, ROOT, audit, db, get_integration, get_setting, init_db, now, set_integration, set_setting
 from .secrets_store import decrypt, encrypt
 
@@ -62,6 +62,33 @@ async def security_headers(request: Request, call_next):
     if request.url.path.startswith("/static/") and request.url.query:
         response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
     return response
+
+
+@app.middleware("http")
+async def aegis_deception(request: Request, call_next):
+    """AEGIS deception layer: prompt traps, honey paths, decoy labyrinth and honeytokens in request headers/query."""
+    path = request.url.path
+    if path.startswith("/static/") or path.startswith("/api/v1/aegis"):
+        return await call_next(request)
+    try:
+        blob = request.url.query + " " + " ".join(v for k, v in request.headers.items() if k not in ("cookie", "host", "accept", "accept-encoding", "accept-language"))
+        match = aegis.match_request(path, blob)
+    except Exception:
+        match = None
+    if not match:
+        return await call_next(request)
+    trap, where, depth = match
+    from starlette.concurrency import run_in_threadpool
+    cfg = aegis.cached_config()
+    ip = aegis.client_ip(request, cfg)
+    await run_in_threadpool(aegis.record_hit, trap, ip=ip, ua=request.headers.get("user-agent", ""),
+                            method=request.method, path=path, where=where, depth=depth)
+    if where == "request_honeytoken":
+        return await call_next(request)     # credential use is recorded; let the real app answer as usual
+    import asyncio
+    await asyncio.sleep(max(0, min(int(cfg.get("tarpit_seconds") or 0), 30)) * (1 + min(depth, 5) * 0.5))
+    ctype, body = aegis.decoy_response(trap, where, path, depth)
+    return Response(content=body, media_type=ctype, headers={"Cache-Control": "no-store", "X-Robots-Tag": "noindex"})
 
 
 
@@ -2070,6 +2097,96 @@ def studio_council_sched_delete(sid: int, user=Admin):
         conn.execute("DELETE FROM council_schedules WHERE id = ?", (sid,))
         conn.commit()
     return {"ok": True}
+
+
+# ── AEGIS: adversarial-AI defense ──
+
+@app.get("/api/v1/aegis")
+def aegis_summary(user=User):
+    with db() as conn:
+        return aegis.summary(conn)
+
+
+@app.put("/api/v1/aegis/config")
+def aegis_config_save(body: dict = Body(...), user=Admin):
+    with db() as conn:
+        return aegis.save_config(conn, body, user["username"])
+
+
+@app.post("/api/v1/aegis/scan")
+def aegis_scan_text(body: dict = Body(...), user=User):
+    text = str(body.get("text") or "")[:60000]
+    if not text.strip():
+        raise HTTPException(422, "Paste some text to scan")
+    with db() as conn:
+        cfg = aegis.config(conn)
+        if body.get("judge"):
+            cfg = {**cfg, "llm_judge": True, "judge_min": 0}
+        return aegis.assess(conn, text, cfg)
+
+
+@app.post("/api/v1/aegis/adversaries/scan")
+def aegis_adversaries_scan(body: dict = Body(default={}), user=User):
+    with db() as conn:
+        return {"adversaries": aegis.scan_adversaries(conn, hours=store.clamp(body.get("hours"), 1, 168, 24))}
+
+
+@app.get("/api/v1/aegis/adversaries/{ip}")
+def aegis_adversary_detail(ip: str, user=User):
+    with db() as conn:
+        return aegis.score_ip(conn, store.text(ip, 64), 72)
+
+
+@app.post("/api/v1/aegis/findings/{finding_id}")
+def aegis_finding_status(finding_id: int, body: dict = Body(...), user=User):
+    with db() as conn:
+        if not aegis.set_finding_status(conn, finding_id, str(body.get("status") or ""), user["username"]):
+            raise HTTPException(404, "Finding not found or invalid status")
+    return {"ok": True}
+
+
+@app.post("/api/v1/aegis/traps")
+def aegis_trap_create(body: dict = Body(...), user=Admin):
+    try:
+        with db() as conn:
+            return aegis.create_trap(conn, body, user["username"])
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.put("/api/v1/aegis/traps/{trap_id}")
+def aegis_trap_toggle(trap_id: int, body: dict = Body(...), user=Admin):
+    with db() as conn:
+        if not aegis.set_trap(conn, trap_id, bool(body.get("enabled")), user["username"]):
+            raise HTTPException(404, "Trap not found")
+    return {"ok": True}
+
+
+@app.delete("/api/v1/aegis/traps/{trap_id}")
+def aegis_trap_delete(trap_id: int, user=Admin):
+    with db() as conn:
+        if not aegis.set_trap(conn, trap_id, None, user["username"], delete=True):
+            raise HTTPException(404, "Trap not found")
+    return {"ok": True}
+
+
+@app.post("/api/v1/aegis/redteam")
+def aegis_redteam_run(body: dict = Body(default={}), user=User):
+    try:
+        with db() as conn:
+            return aegis.run_redteam(conn, user["username"], count=store.clamp(body.get("count"), 4, 80, 24),
+                                     use_llm=bool(body.get("use_llm")), live=store.clamp(body.get("live"), 0, 5, 0))
+    except ai.AIError as exc:
+        raise HTTPException(UPSTREAM_FAILED, str(exc)) from exc
+
+
+@app.post("/api/v1/aegis/redteam/{redteam_id}/promote")
+def aegis_redteam_promote(redteam_id: int, user=Admin):
+    try:
+        with db() as conn:
+            return {"created": aegis.promote_misses(conn, redteam_id, user["username"])}
+    except ValueError as exc:
+        raise HTTPException(404, str(exc)) from exc
 
 
 app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")

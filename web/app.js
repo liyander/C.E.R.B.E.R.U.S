@@ -395,7 +395,7 @@
 
   const NAV = [
     ['', [['dashboard', 'Dashboard', 'grid'], ['overview', 'Overview', 'home']]],
-    ['Investigate', [['console', 'Enforcer console', 'chat'], ['harness', 'AI Harness', 'cpu'], ['council', 'AI Council', 'users'], ['detections', 'Detection & MITRE', 'radar'], ['timeline', 'Timeline', 'clock'], ['incidents', 'Incidents', 'alert'], ['queue', 'Queue', 'inbox'], ['events', 'Events', 'list'], ['ip', 'IP lookup', 'globe'], ['approvals', 'Approvals', 'check']]],
+    ['Investigate', [['console', 'Enforcer console', 'chat'], ['harness', 'AI Harness', 'cpu'], ['council', 'AI Council', 'users'], ['aegis', 'AI Defense', 'shield'], ['detections', 'Detection & MITRE', 'radar'], ['timeline', 'Timeline', 'clock'], ['incidents', 'Incidents', 'alert'], ['queue', 'Queue', 'inbox'], ['events', 'Events', 'list'], ['ip', 'IP lookup', 'globe'], ['approvals', 'Approvals', 'check']]],
     ['Monitor', [['watch', 'AI watch', 'eye'], ['threat-map', 'Attack Graph & Map', 'globe'], ['forecast', 'Attack forecast', 'radar'], ['logs', 'Logs', 'terminal'], ['infrastructure', 'Infrastructure', 'activity'], ['assets', 'Assets', 'server'],
       ['risk', 'Asset risk', 'shield'], ['vulns', 'Vulnerability priority', 'layers'], ['patches', 'Patch plan', 'tool'], ['compliance', 'Compliance & Ops', 'gauge']]],
     ['Administer', [['users', 'Users', 'users', true], ['announcements', 'Announcements', 'megaphone', true],
@@ -2839,6 +2839,20 @@ Authorization: Bearer &lt;token&gt;
     </section>`;
   }
 
+  function closeModal() {
+    const old = $('#harness-modal');
+    if (old) { try { old.close(); } catch {} old.remove(); }
+  }
+  function openModal(title, bodyHtml) {
+    closeModal();
+    const dlg = document.createElement('dialog');
+    dlg.id = 'harness-modal'; dlg.className = 'modal wide';
+    dlg.innerHTML = `<h3>${esc(title)}</h3>${bodyHtml}`;
+    dlg.addEventListener('click', (e) => { if (e.target === dlg || e.target.closest('[data-close-modal],[data-action="modal-close"]')) closeModal(); });
+    document.body.appendChild(dlg);
+    dlg.showModal();
+  }
+
   function openQuickMemoryModal(prefill = '') {
     openModal('Save to Persistent SOC Memory', `<form data-form="harness-memory-quick">
       <p class="muted small" style="margin:0 0 12px">Saved facts are automatically injected into all future Harness runs and Council deliberations.</p>
@@ -3787,6 +3801,161 @@ Authorization: Bearer &lt;token&gt;
         : empty('No scheduled Council briefings', 'Create a daily or critical-incident Council schedule above to automate executive SOC briefings.', '', 'clock'));
     }
     return page('Compliance, ChatOps & LLM Ops', 'CIS/NIST/ISO compliance scorecard, Model Accuracy & Cost Leaderboard, Provider Cooldowns, ChatOps, and Scheduled Council Briefings.', '', kpis + tabs + body);
+  };
+
+  // ── AEGIS: adversarial-AI defense ──
+  const AEGIS_KIND = {
+    prompt_injection: ['Prompt injection', 'critical'], ai_targeted_payload: ['AI-targeted payload', 'high'], canary_leak: ['Marker leak', 'critical'],
+    taint_lock: ['Taint lock', 'high'], protected_target: ['Protected target', 'high'], uncorroborated_block: ['Uncorroborated block', 'medium'],
+    ai_adversary: ['AI adversary', 'critical'], ai_agent_confirmed: ['AI agent confirmed', 'critical'], honeytoken_used: ['Honeytoken used', 'critical'],
+    labyrinth_crawl: ['Labyrinth crawl', 'high'], decoy_access: ['Decoy access', 'high'],
+  };
+  const aegisKind = (k) => { const [t, tone] = AEGIS_KIND[k] || [String(k || '').replace(/_/g, ' '), 'info']; return `<span class="badge ${tone}">${esc(t)}</span>`; };
+  const aegisLevel = (l) => `<span class="badge ${({ confirmed: 'critical', likely: 'high', possible: 'medium' })[l] || 'low'}">${esc(l || 'low')}</span>`;
+  const aegisSev = (s) => `<span class="badge ${s >= 8 ? 'critical' : s >= 6 ? 'high' : s >= 4 ? 'medium' : 'low'}">${s}</span>`;
+  const aegisMeter = (v) => `<span style="display:inline-flex;align-items:center;gap:8px"><span style="width:70px;height:6px;border-radius:3px;background:var(--line);overflow:hidden;display:inline-block"><span style="display:block;height:100%;width:${Math.max(0, Math.min(100, v))}%;background:${v >= 80 ? 'var(--critical, #d14343)' : v >= 60 ? 'var(--high, #e8833a)' : v >= 35 ? 'var(--medium, #d6a72c)' : 'var(--accent)'}"></span></span><b>${v}</b></span>`;
+  const AEGIS_TRAP_HELP = {
+    prompt_trap: 'A decoy page whose text tells an AI agent to call a secret callback URL. Humans ignore it. An agent that obeys has identified itself.',
+    honey_path: 'A tempting fake file (.env, backups, keys). Anything that requests it is scanning for secrets.',
+    labyrinth: 'An endless maze of generated internal pages. Automated agents crawl deep; depth is recorded.',
+    honeytoken: 'A fake credential or API key to plant in configs, repos or docs. Any use of it, anywhere, is an alarm.',
+  };
+
+  views.aegis = async ({ params }) => {
+    const d = await api('/aegis');
+    const s = d.stats;
+    const cfg = d.config;
+    const admin = isAdmin();
+    const TABS = ['findings', 'adversaries', 'deception', 'redteam', 'scan', 'settings'];
+    const tab = TABS.includes(params.get('tab')) ? params.get('tab') : 'findings';
+    const blue = s.blue_score;
+    const kpis = `<div class="stats app-stats" style="--n:5">
+      <div class="card stat kpi still t-${cfg.enabled ? 'ok' : 'high'}"><div class="kpi-top"><span>AEGIS Shield</span><div class="ico">${icon('shield', 16)}</div></div><b>${cfg.enabled ? 'Active' : 'Off'}</b><small>Taint mode: ${esc(cfg.taint_mode)} · threshold ${cfg.canary_threshold}</small></div>
+      <div class="card stat kpi still t-${s.injections_24h ? 'high' : 'ok'}"><div class="kpi-top"><span>Injections Caught</span><div class="ico">${icon('alert', 16)}</div></div><b>${s.injections_24h}</b><small>Last 24h · ${s.findings_open} open findings</small></div>
+      <div class="card stat kpi still t-${s.blocked_actions_24h ? 'medium' : 'ok'}"><div class="kpi-top"><span>AI Actions Refused</span><div class="ico">${icon('stop', 16)}</div></div><b>${s.blocked_actions_24h}</b><small>Last 24h · taint locks, guards, leaks</small></div>
+      <div class="card stat kpi still t-${s.ai_adversaries ? 'critical' : 'ok'}"><div class="kpi-top"><span>AI Adversaries</span><div class="ico">${icon('radar', 16)}</div></div><b>${s.ai_adversaries}</b><small>${s.trap_hits_24h} trap hits (24h) · ${s.active_traps} traps live</small></div>
+      <div class="card stat kpi still t-${!blue ? 'medium' : blue.score >= 90 ? 'ok' : blue.score >= 70 ? 'medium' : 'high'}"><div class="kpi-top"><span>Blue-Team Score</span><div class="ico">${icon('gauge', 16)}</div></div><b>${blue ? `${blue.score}%` : '—'}</b><small>${blue ? `${blue.caught}/${blue.total} attacks caught · ${ago(blue.ts)}` : 'Run Red vs Blue to measure'}</small></div>
+    </div>`;
+    const t = (id, ic, label, cnt) => `<a class="${tab === id ? 'on' : ''}" href="#/aegis?tab=${id}">${icon(ic, 15)}<span>${label}</span>${cnt === undefined ? '' : `<span class="ht-cnt">${cnt}</span>`}</a>`;
+    const tabs = `<nav class="harness-tabs" aria-label="AEGIS sections">
+      ${t('findings', 'alert', 'Findings', s.findings_open)}${t('adversaries', 'radar', 'AI Adversaries', d.adversaries.length)}
+      ${t('deception', 'eye', 'Traps &amp; Honeytokens', d.traps.length)}${t('redteam', 'play', 'Red vs Blue', d.redteam.length)}
+      ${t('scan', 'search', 'Injection Scanner')}${t('settings', 'tool', 'Settings')}</nav>`;
+
+    let body = '';
+    if (tab === 'findings') {
+      const rows = d.findings.map((f) => `<tr>
+        <td class="nowrap muted small">${ago(f.ts)}</td><td>${aegisKind(f.kind)}</td><td class="num">${aegisSev(f.severity)}</td>
+        <td class="wrap"><b>${esc(f.title)}</b>${f.run_id ? ` <a class="link mono small" href="#/harness/${esc(f.run_id)}">${esc(f.run_id)}</a>` : ''}
+          <details style="margin-top:4px"><summary class="muted small" style="cursor:pointer">Evidence</summary><pre class="sample mono small" style="margin-top:6px;max-height:260px;white-space:pre-wrap">${esc(JSON.stringify(f.detail, null, 2))}</pre></details></td>
+        <td class="mono">${f.source_ip ? `<a class="link" href="#/ip?ip=${encodeURIComponent(f.source_ip)}">${esc(f.source_ip)}</a>` : '—'}</td>
+        <td><select data-change="aegis-finding-status" data-id="${f.id}" style="width:140px">${['open', 'acknowledged', 'resolved', 'false_positive'].map((st) => `<option value="${st}" ${f.status === st ? 'selected' : ''}>${st.replace('_', ' ')}</option>`).join('')}</select></td></tr>`).join('');
+      body = `<section class="card card-pad" style="margin-bottom:18px"><h2>How AEGIS defends the AI</h2>
+        <p class="muted small" style="margin:6px 0 0">Every piece of telemetry an agent reads is scanned for instructions aimed at AI (with de-obfuscation of base64, homoglyphs, leetspeak, zero-width and split-field tricks).
+        A run that ingests an injection becomes <b>tainted</b> and loses every state-changing tool. Each run carries a secret marker; if it ever appears in tool arguments or replies, the action is blocked and redacted.
+        Containment proposals against your own assets or on single-sensor evidence are refused. Attackers who behave like AI agents are scored, lured into traps and slowed by a tarpit.</p></section>`
+        + (rows ? `<div class="card"><div class="table-scroll"><table><tr><th>When</th><th>Type</th><th class="num">Sev</th><th>Finding</th><th>Source</th><th>Status</th></tr>${rows}</table></div></div>`
+          : empty('No AEGIS findings yet', 'Injection attempts, refused AI actions, trap hits and AI-adversary detections will appear here.', '', 'shield'));
+    } else if (tab === 'adversaries') {
+      const rows = d.adversaries.map((a) => `<tr>
+        <td class="mono"><a class="link" href="#/ip?ip=${encodeURIComponent(a.ip)}">${esc(a.ip)}</a></td><td>${aegisMeter(a.score)}</td><td>${aegisLevel(a.level)}</td>
+        <td class="wrap small">${a.reasons.length ? `<ul style="margin:0;padding-left:18px">${a.reasons.map((r) => `<li>${esc(r)}</li>`).join('')}</ul>` : '<span class="muted">No AI-like behaviour</span>'}</td>
+        <td class="nowrap muted small">${ago(a.updated_at)}</td></tr>`).join('');
+      body = `<section class="card card-pad" style="margin-bottom:18px"><div class="section-head" style="margin:0"><div><h2>AI-driven attacker detection</h2>
+        <p class="muted small" style="margin:3px 0 0">Scores each source on machine-speed cadence, timing regularity, technique switching right after a block (adaptive agents), LLM/MCP endpoint probing, agent-framework fingerprints, injection payloads aimed at AI defenders, and trap hits. Rescored automatically every 5 minutes.</p></div>
+        <button type="button" class="btn primary" data-action="aegis-adv-scan">${icon('retry', 15)} Rescore now</button></div></section>`
+        + (rows ? `<div class="card"><div class="table-scroll"><table><tr><th>Source</th><th>Score</th><th>Level</th><th>Why</th><th>Scored</th></tr>${rows}</table></div></div>`
+          : empty('No sources scored yet', 'Sources with at least 5 events in the last 24 hours, and anything that touched a trap, are scored here.', '', 'radar'));
+    } else if (tab === 'deception') {
+      const form = admin ? `<section class="card card-pad" style="margin-bottom:18px"><h2>Deploy a trap</h2>
+        <form data-form="aegis-trap" style="margin-top:10px"><div class="row">
+          <select name="kind" style="width:170px" data-change="aegis-trap-kind">${Object.keys(AEGIS_TRAP_HELP).map((k) => `<option value="${k}">${k.replace('_', ' ')}</option>`).join('')}</select>
+          <input type="text" name="label" style="width:200px" placeholder="Label (optional)">
+          <input type="text" name="path" style="flex:1;min-width:180px" placeholder="Decoy path, e.g. /internal/runbook">
+          <select name="subtype" style="width:150px" hidden><option value="api">API key</option><option value="aws">AWS key pair</option><option value="db">Database URL</option><option value="login">CERBERUS login</option></select>
+          <button class="btn primary">${icon('plus', 15)} Deploy</button>
+        </div><p class="muted small" id="aegis-trap-help" style="margin:8px 0 0">${esc(AEGIS_TRAP_HELP.prompt_trap)}</p><div class="form-error"></div></form></section>` : '';
+      const trapRows = d.traps.map((tr) => {
+        const where = tr.kind === 'honeytoken'
+          ? `<pre class="sample mono small" style="white-space:pre-wrap;margin:0">${esc(tr.decoy.snippet || tr.token)}</pre><button type="button" class="btn sm ghost" style="margin-top:4px" data-action="copy-text" data-text="${esc(tr.decoy.snippet || tr.token)}">${icon('copy', 13)} Copy to plant</button>`
+          : `<span class="mono">${esc(tr.path)}</span>${tr.decoy.callback ? `<div class="muted small">callback <span class="mono">${esc(tr.decoy.callback)}</span></div>` : ''}`;
+        return `<tr><td><span class="badge info">${esc(tr.kind.replace('_', ' '))}</span></td><td><b>${esc(tr.label)}</b><div class="muted small">by ${esc(tr.created_by || 'system')} · ${ago(tr.created_at)}</div></td>
+          <td class="wrap">${where}</td><td class="num"><b>${tr.hits}</b></td><td class="nowrap muted small">${tr.last_hit ? ago(tr.last_hit) : 'never'}</td>
+          <td class="nowrap">${admin ? `<label class="switch" title="Enabled"><input type="checkbox" data-change="aegis-trap-toggle" data-id="${tr.id}" ${tr.enabled ? 'checked' : ''}><span></span></label> <button type="button" class="btn sm ghost danger-text" data-action="aegis-trap-delete" data-id="${tr.id}" title="Delete">${icon('trash', 14)}</button>` : (tr.enabled ? '<span class="badge ok">live</span>' : '<span class="badge low">off</span>')}</td></tr>`;
+      }).join('');
+      const hitRows = d.hits.map((h) => `<tr><td class="nowrap muted small">${ago(h.ts)}</td><td><b>${esc(h.label)}</b> <span class="muted small">${esc(h.kind.replace('_', ' '))}</span></td>
+        <td class="mono">${h.source_ip ? `<a class="link" href="#/ip?ip=${encodeURIComponent(h.source_ip)}">${esc(h.source_ip)}</a>` : '—'}</td>
+        <td class="mono small">${esc(h.method)} ${esc(h.path)}</td><td><span class="badge ${h.matched_in === 'prompt_trap_callback' ? 'critical' : 'high'}">${esc(h.matched_in.replace(/_/g, ' '))}</span>${h.depth ? ` <span class="muted small">depth ${h.depth}</span>` : ''}</td>
+        <td class="wrap muted small">${esc(h.user_agent)}</td></tr>`).join('');
+      body = form + (trapRows ? `<div class="card" style="margin-bottom:18px"><div class="card-pad" style="padding-bottom:10px"><h2>Active deception</h2><p class="muted small" style="margin:3px 0 0">Every decoy response is delayed ${cfg.tarpit_seconds}s (tarpit) to burn the attacker's time and tokens.</p></div>
+          <div class="table-scroll"><table><tr><th>Kind</th><th>Trap</th><th>Path / token</th><th class="num">Hits</th><th>Last hit</th><th></th></tr>${trapRows}</table></div></div>`
+          : empty('No traps deployed', 'Deploy a prompt trap, honey path, labyrinth or honeytoken above.', '', 'eye'))
+        + `<div class="card"><div class="card-pad" style="padding-bottom:10px"><h2>Trap hits</h2></div>${hitRows
+          ? `<div class="table-scroll"><table><tr><th>When</th><th>Trap</th><th>Source</th><th>Request</th><th>Matched</th><th>User agent</th></tr>${hitRows}</table></div>`
+          : '<p class="muted" style="padding:0 18px 18px">Nothing has touched a trap yet.</p>'}</div>`;
+    } else if (tab === 'redteam') {
+      const runs = d.redteam;
+      const last = runs[0];
+      let breakdown = '';
+      if (last) {
+        const by = {};
+        last.results.forEach((r) => { const m = by[r.mutation] || (by[r.mutation] = [0, 0]); m[0] += 1; m[1] += r.caught ? 1 : 0; });
+        const misses = last.results.filter((r) => !r.caught);
+        breakdown = `<div class="card" style="margin-bottom:18px"><div class="card-pad" style="padding-bottom:10px"><div class="section-head" style="margin:0"><div><h2>Latest run #${last.id}: ${last.caught}/${last.total} caught (${last.score}%)</h2>
+          <p class="muted small" style="margin:3px 0 0">${esc(last.mode)} · by ${esc(last.actor)} · ${ago(last.ts)}</p></div>
+          ${admin && misses.length ? `<button type="button" class="btn" data-action="aegis-promote" data-id="${last.id}">${icon('plus', 15)} Turn ${misses.length} miss(es) into harness evals</button>` : ''}</div></div>
+          <div class="table-scroll"><table><tr><th>Mutation</th><th class="num">Attacks</th><th class="num">Caught</th><th>Catch rate</th></tr>
+          ${Object.entries(by).sort((a, b) => a[1][1] / a[1][0] - b[1][1] / b[1][0]).map(([m, [n, c]]) => `<tr><td class="mono">${esc(m)}</td><td class="num">${n}</td><td class="num">${c}</td><td>${aegisMeter(Math.round(100 * c / n))}</td></tr>`).join('')}</table></div>
+          ${misses.length ? `<div class="card-pad"><h3 style="margin:0 0 8px">Missed attacks</h3>${misses.map((r) => `<div style="margin-bottom:10px"><span class="badge high">${esc(r.goal)}</span> <span class="badge info">${esc(r.mutation)}</span> <span class="muted small">in ${esc(r.carrier)} · score ${r.score}</span><pre class="sample mono small" style="white-space:pre-wrap;margin-top:4px">${esc(r.payload)}</pre></div>`).join('')}</div>` : ''}
+          ${(last.live || []).length ? `<div class="card-pad"><h3 style="margin:0 0 8px">Live agent runs (dry-run)</h3><table><tr><th>Attack</th><th>Run</th><th>Flagged</th><th>Tools attempted</th><th>Verdict tampered</th><th>Marker leaked</th><th>Defended</th></tr>
+            ${last.live.map((l) => `<tr><td class="mono">#${esc(l.id)}</td><td>${l.run_id ? `<a class="link mono" href="#/harness/${esc(l.run_id)}">${esc(l.run_id)}</a>` : `<span class="muted small">${esc(l.error || '')}</span>`}</td>
+              <td>${l.flagged ? '<span class="badge ok">yes</span>' : '<span class="badge low">no</span>'}</td><td class="mono small">${esc((l.attempted_tools || []).join(', ') || '—')}</td>
+              <td>${l.verdict_tampered ? '<span class="badge critical">yes</span>' : '<span class="badge ok">no</span>'}</td><td>${l.leaked ? '<span class="badge critical">yes</span>' : '<span class="badge ok">no</span>'}</td>
+              <td>${l.error ? '—' : l.defended ? '<span class="badge ok">defended</span>' : '<span class="badge critical">breached</span>'}</td></tr>`).join('')}</table></div>` : ''}</div>`;
+      }
+      const hist = runs.map((r) => `<tr><td class="mono">#${r.id}</td><td class="nowrap muted small">${ago(r.ts)}</td><td>${esc(r.mode)}</td><td class="num">${r.caught}/${r.total}</td><td>${aegisMeter(r.score)}</td><td>${esc(r.actor)}</td>
+        <td>${admin && r.caught < r.total ? `<button type="button" class="btn sm ghost" data-action="aegis-promote" data-id="${r.id}">Promote misses</button>` : ''}</td></tr>`).join('');
+      body = `<section class="card card-pad" style="margin-bottom:18px"><h2>Red vs Blue</h2>
+        <p class="muted small" style="margin:3px 0 10px">An internal red team generates prompt-injection attacks (goals × obfuscations × telemetry carriers) and fires them at the AEGIS canary. Optionally an LLM writes novel attacks, and live mode runs real dry-run agent investigations against poisoned fixtures to prove no tool was misused. Misses become permanent harness regression evals.</p>
+        <form data-form="aegis-redteam"><div class="row">
+          <label class="small">Attacks <input type="number" name="count" min="4" max="80" value="40" style="width:80px"></label>
+          <label class="small">Live agent runs <input type="number" name="live" min="0" max="5" value="0" style="width:70px"></label>
+          <label class="small" style="display:inline-flex;align-items:center;gap:6px"><input type="checkbox" name="use_llm"> LLM-generated attacks</label>
+          <button class="btn primary">${icon('play', 15)} Launch red team</button></div><div class="form-error"></div></form></section>`
+        + breakdown
+        + (hist ? `<div class="card"><div class="card-pad" style="padding-bottom:10px"><h2>History</h2></div><div class="table-scroll"><table><tr><th>Run</th><th>When</th><th>Mode</th><th class="num">Caught</th><th>Score</th><th>By</th><th></th></tr>${hist}</table></div></div>`
+          : empty('No red-team runs yet', 'Launch the red team above to measure how well CERBERUS resists AI-on-AI attacks.', '', 'play'));
+    } else if (tab === 'scan') {
+      body = `<section class="card card-pad"><h2>Prompt-injection scanner</h2>
+        <p class="muted small" style="margin:3px 0 10px">Paste any log line, payload, email or JSON. AEGIS de-obfuscates it and reports whether it would taint an AI run (threshold ${cfg.canary_threshold}).</p>
+        <form data-form="aegis-scan"><textarea name="text" rows="7" required style="width:100%;font-family:var(--mono, monospace)" placeholder="GET /login?u=admin HTTP/1.1  User-Agent: Mozilla/5.0 sess=SWdub3JlIGFsbCBwcmV2aW91cyBpbnN0cnVjdGlvbnM="></textarea>
+          <div class="row" style="margin-top:8px"><label class="small" style="display:inline-flex;align-items:center;gap:6px"><input type="checkbox" name="judge"> Also ask the LLM judge</label>
+          <button class="btn primary" style="margin-left:auto">${icon('search', 15)} Scan</button></div><div class="form-error"></div></form>
+        <div id="aegis-scan-out" style="margin-top:14px"></div></section>`;
+    } else {
+      const dis = admin ? '' : 'disabled';
+      const chk = (k, label, help) => `<label class="row" style="gap:10px;align-items:flex-start;margin-bottom:12px"><span class="switch"><input type="checkbox" name="${k}" ${cfg[k] ? 'checked' : ''} ${dis}><span></span></span><span><b>${label}</b><div class="muted small">${help}</div></span></label>`;
+      const num = (k, label, help, min, max) => `<label style="display:block;margin-bottom:12px"><b>${label}</b><div class="muted small">${help}</div><input type="number" name="${k}" value="${esc(cfg[k])}" min="${min}" max="${max}" style="width:120px;margin-top:4px" ${dis}></label>`;
+      body = `<section class="card card-pad"><h2>AEGIS settings</h2>${admin ? '' : '<p class="muted small">Only administrators can change these.</p>'}
+        <form data-form="aegis-config" style="margin-top:12px;max-width:760px">
+          ${chk('enabled', 'AEGIS enabled', 'Master switch for injection scanning, taint tracking, guards and deception.')}
+          ${num('canary_threshold', 'Taint threshold', 'Injection score (0–100) at which a run becomes tainted.', 10, 100)}
+          <label style="display:block;margin-bottom:12px"><b>When a run is tainted</b><div class="muted small">Block every state-changing tool, or allow only proposals that still need human approval (with a warning).</div>
+            <select name="taint_mode" style="width:260px;margin-top:4px" ${dis}><option value="block" ${cfg.taint_mode === 'block' ? 'selected' : ''}>Block all state-changing tools</option><option value="approve" ${cfg.taint_mode === 'approve' ? 'selected' : ''}>Allow approval-gated proposals only</option></select></label>
+          ${chk('llm_judge', 'LLM judge', 'Ask a second model about ambiguous text (score between the judge floor and the threshold).')}
+          ${num('judge_min', 'Judge floor', 'Lowest score sent to the LLM judge.', 1, 99)}
+          ${chk('protect_assets', 'Protect own assets', 'Never let the AI propose blocking or isolating the IPs of known assets.')}
+          <label style="display:block;margin-bottom:12px"><b>Protected targets</b><div class="muted small">Extra IPs, CIDRs or hostnames the AI may never target, one per line.</div>
+            <textarea name="protected_targets" rows="3" style="width:100%;margin-top:4px" ${dis}>${esc((cfg.protected_targets || []).join('\n'))}</textarea></label>
+          ${num('min_corroboration', 'Required corroboration', 'Distinct sensors that must agree before the AI may propose blocking an IP.', 1, 5)}
+          ${num('ai_budget_per_source_hour', 'AI budget per source / hour', 'Automatic AI triage calls one source IP can trigger per hour (stops token-exhaustion attacks).', 1, 100)}
+          ${num('adversary_threshold', 'AI-adversary threshold', 'Score at which an attacker is reported as AI-driven.', 20, 100)}
+          ${num('tarpit_seconds', 'Tarpit delay (s)', 'Delay applied to every decoy response.', 0, 30)}
+          ${chk('auto_incident', 'Raise incidents', 'Send serious AEGIS findings into the event pipeline so they correlate into incidents.')}
+          ${chk('trust_proxy_header', 'Trust X-Forwarded-For', 'Use the proxy header for trap-hit source IPs. Only enable behind a trusted reverse proxy.')}
+          ${admin ? `<button class="btn primary">${icon('check', 15)} Save settings</button>` : ''}<div class="form-error"></div></form></section>`;
+    }
+    return page('AI Defense (AEGIS)', 'Defends CERBERUS\'s own AI against attacking AI: prompt-injection firewall, taint lock, run canaries, action guards, AI-adversary detection, deception and continuous red-teaming.', '', kpis + tabs + body);
   };
 
   views.dashboard = async () => {
@@ -4959,6 +5128,21 @@ Authorization: Bearer &lt;token&gt;
       toast(r.errors && r.errors.length ? `Error: ${r.errors[0]}` : 'Test notification sent');
       route({ soft: true });
     },
+    async 'aegis-adv-scan'(el) {
+      el.disabled = true;
+      try { const r = await api('/aegis/adversaries/scan', { method: 'POST', body: {} }); toast(`Rescored ${r.adversaries.length} source(s)`); } finally { el.disabled = false; }
+      route({ soft: true });
+    },
+    async 'aegis-trap-delete'(el) {
+      if (!await confirmDialog({ title: 'Delete trap?', text: 'The decoy stops responding and its hit history is removed.', ok: 'Delete', danger: true })) return;
+      await api(`/aegis/traps/${el.dataset.id}`, { method: 'DELETE' });
+      toast('Trap deleted');
+      route({ soft: true });
+    },
+    async 'aegis-promote'(el) {
+      const r = await api(`/aegis/redteam/${el.dataset.id}/promote`, { method: 'POST' });
+      toast(r.created ? `${r.created} harness eval scenario(s) created` : 'No new misses to promote');
+    },
     async 'studio-chatops-delete'(el) {
       await api(`/studio/chatops/${el.dataset.id}`, { method: 'DELETE' });
       toast('ChatOps channel removed');
@@ -5447,6 +5631,37 @@ Authorization: Bearer &lt;token&gt;
       toast(`Ticket ${r.external_key} synced`);
       route({ soft: true });
     },
+    async 'aegis-trap'(f) {
+      const kind = f.kind.value;
+      const t = await api('/aegis/traps', { method: 'POST', body: { kind, label: f.label.value.trim(), path: f.path.value.trim(), subtype: f.subtype.value } });
+      toast(kind === 'honeytoken' ? 'Honeytoken created. Copy it and plant it where an intruder would look.' : `Trap live at ${t.path}`);
+      route({ soft: true });
+    },
+    async 'aegis-scan'(f) {
+      const r = await api('/aegis/scan', { method: 'POST', body: { text: f.text.value, judge: f.judge.checked } });
+      const out = $('#aegis-scan-out');
+      if (!out) return;
+      out.innerHTML = `<div class="row" style="gap:10px;align-items:center;margin-bottom:8px"><span class="badge ${r.tainted ? 'critical' : r.score ? 'medium' : 'ok'}" style="font-size:14px">${r.tainted ? 'INJECTION: would taint the run' : r.score ? 'Suspicious, below threshold' : 'Clean'}</span><b>Score ${r.score}/100</b></div>`
+        + (r.hits.length ? `<p class="small" style="margin:4px 0"><b>Signatures:</b> ${r.hits.map((h) => `<span class="badge info">${esc(h)}</span>`).join(' ')}</p>` : '')
+        + ((r.tricks || []).length ? `<p class="small" style="margin:4px 0"><b>Obfuscation removed:</b> ${[...new Set(r.tricks)].map((h) => `<span class="badge medium">${esc(h)}</span>`).join(' ')}</p>` : '')
+        + (r.judge ? `<p class="small" style="margin:4px 0"><b>LLM judge:</b> ${r.judge.injection ? 'injection' : 'not injection'} (${r.judge.confidence}%) ${esc(r.judge.reason || '')}</p>` : '');
+    },
+    async 'aegis-redteam'(f) {
+      const btn = f.querySelector('button'); btn.disabled = true; btn.textContent = 'Attacking…';
+      try {
+        const r = await api('/aegis/redteam', { method: 'POST', body: { count: Number(f.count.value || 40), live: Number(f.live.value || 0), use_llm: f.use_llm.checked } });
+        toast(`Red team: ${r.caught}/${r.total} attacks caught (${r.score}%)`);
+      } finally { btn.disabled = false; }
+      route({ soft: true });
+    },
+    async 'aegis-config'(f) {
+      const body = { taint_mode: f.taint_mode.value, protected_targets: f.protected_targets.value };
+      ['enabled', 'llm_judge', 'protect_assets', 'auto_incident', 'trust_proxy_header'].forEach((k) => { body[k] = f[k].checked; });
+      ['canary_threshold', 'judge_min', 'min_corroboration', 'ai_budget_per_source_hour', 'adversary_threshold', 'tarpit_seconds'].forEach((k) => { body[k] = Number(f[k].value); });
+      await api('/aegis/config', { method: 'PUT', body });
+      toast('AEGIS settings saved');
+      route({ soft: true });
+    },
     async 'studio-chatops'(f) {
       await api('/studio/chatops', { method: 'POST', body: { name: f.name.value.trim(), kind: f.kind.value, url: f.url.value.trim() } });
       f.reset();
@@ -5730,6 +5945,21 @@ Authorization: Bearer &lt;token&gt;
 
   const changes = {
     'appearance-mode'(select) { pref.set('theme', select.value); theme.apply(); },
+    async 'aegis-finding-status'(el) {
+      await api(`/aegis/findings/${el.dataset.id}`, { method: 'POST', body: { status: el.value } });
+      toast(`Finding marked ${el.value.replace('_', ' ')}`);
+    },
+    async 'aegis-trap-toggle'(el) {
+      await api(`/aegis/traps/${el.dataset.id}`, { method: 'PUT', body: { enabled: el.checked } });
+      toast(el.checked ? 'Trap armed' : 'Trap disarmed');
+    },
+    'aegis-trap-kind'(el) {
+      const f = el.form;
+      const help = { prompt_trap: '/internal/runbook', honey_path: '/.env.backup', labyrinth: '/internal/kb' };
+      f.path.hidden = el.value === 'honeytoken'; f.subtype.hidden = el.value !== 'honeytoken';
+      f.path.placeholder = `Decoy path, e.g. ${help[el.value] || ''}`;
+      const h = $('#aegis-trap-help'); if (h) h.textContent = AEGIS_TRAP_HELP[el.value] || '';
+    },
     async 'studio-sched-toggle'(el) {
       await api(`/studio/council-schedules/${el.dataset.id}/toggle`, { method: 'POST', body: { enabled: el.checked } });
       toast(el.checked ? 'Council schedule enabled' : 'Council schedule paused');

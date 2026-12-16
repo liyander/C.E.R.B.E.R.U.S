@@ -105,6 +105,13 @@ def ingest_event(conn, ev: dict) -> dict:
     asset_id = ev.get("asset_id") or resolve_asset(conn, ev.get("asset"), ev.get("asset_ip"), demo)
     evidence = ev.get("evidence_ref") if isinstance(ev.get("evidence_ref"), dict) else {}
 
+    if source != "aegis":
+        try:
+            from . import aegis
+            aegis.on_event(conn, {"source": source, "source_ip": source_ip, "username": ev.get("username"),
+                                  "message": ev.get("message"), "title": title})
+        except Exception:
+            pass
     incident_id = _correlate(conn, asset_id, source_ip, rule_id, event_type, severity, ts, title, demo)
     cur = conn.execute(
         "INSERT INTO events (source, source_event_id, asset_id, incident_id, event_type, severity, ts, "

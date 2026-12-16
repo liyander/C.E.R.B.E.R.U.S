@@ -51,6 +51,12 @@ BASE_TOOLS = [
         "incident_id": {"type": "integer", "description": "Numeric id, e.g. 3 for INC-0003"},
     }, ["incident_id"]),
     _fn("list_assets", "List known assets with their open-incident counts.", {}),
+    _fn("ai_adversary_score",
+        "AEGIS: score how likely a source IP is an autonomous AI-driven attacker (pacing, adaptation after blocks, "
+        "LLM/MCP endpoint probing, agent clients, injection payloads, deception-trap hits). Omit ip to list top suspects.", {
+            "ip": {"type": "string", "description": "Source IP to score; leave empty for the ranked list"},
+            "hours": {"type": "integer", "description": "Look-back window (default 24, max 168)"},
+        }),
     _fn("propose_response_action",
         "Queue a response action for human Enforcer approval. This does NOT execute anything.", {
             "incident_id": {"type": "integer"},
@@ -338,6 +344,10 @@ def _propose(conn, a, actor):
         return {"error": "target is required"}
     if not conn.execute("SELECT 1 FROM incidents WHERE id = ?", (incident_id,)).fetchone():
         return {"error": "incident not found"}
+    from . import aegis
+    ok, why, _ev = aegis.guard_proposal(conn, action, target)
+    if not ok:
+        return {"error": why}
     dupe = conn.execute(
         "SELECT id FROM approvals WHERE incident_id = ? AND action = ? AND target = ? AND status = 'pending'",
         (incident_id, action, target)).fetchone()
@@ -351,6 +361,15 @@ def _propose(conn, a, actor):
          now(), expires))
     return {"approval_id": cur.lastrowid, "status": "pending",
             "note": "Queued for Enforcer approval. Nothing has been executed."}
+
+
+def _ai_adversary(conn, a, actor):
+    from . import aegis
+    hours = store.clamp(a.get("hours"), 1, 168, 24)
+    ip = store.text(a.get("ip"), 64)
+    if ip:
+        return aegis.score_ip(conn, ip, hours)
+    return {"suspects": [{k: r[k] for k in ("ip", "score", "level", "reasons")} for r in aegis.scan_adversaries(conn, hours)[:15]]}
 
 
 def _query_prometheus(conn, a, actor):
@@ -457,7 +476,7 @@ HANDLERS = {
     "attack_forecast": _forecast, "patch_status": _patch_status,
     "run_server_command": lambda conn, a, actor: {"error": "Commands can only be run from the live chat, where an admin can approve each one."},
     "search_events": _search_events, "list_incidents": _list_incidents, "get_incident": _get_incident,
-    "list_assets": _list_assets, "propose_response_action": _propose,
+    "list_assets": _list_assets, "propose_response_action": _propose, "ai_adversary_score": _ai_adversary,
     "send_report_to_admins": _send_report, "wazuh_summary": _wazuh_summary, "search_wazuh_alerts": _wazuh_search,
     "snort_alerts": _snort_alerts, "get_logins": _get_logins, "openappsec_events": _openappsec_events, "wazuh_agents": _wazuh_agents, "wazuh_configuration_assessment": _wazuh_sca,
     "get_server_health": _server_health, "get_metric_history": _metric_history, "query_prometheus": _query_prometheus, "query_loki": _query_loki,

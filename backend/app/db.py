@@ -267,9 +267,12 @@ def init_db() -> None:
         conn.executescript(council.SCHEMA)
         from . import soc_studio
         conn.executescript(soc_studio.SCHEMA)
+        from . import aegis
+        conn.executescript(aegis.SCHEMA)
         _migrate(conn)
         harness.seed_defaults(conn)
         council.seed_defaults(conn)
+        aegis.seed(conn)
         from . import secrets_store
         secrets_store.migrate(conn, DATA_DIR)
 
