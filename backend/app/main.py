@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import jobs, handover, integrity, nlquery, reliability, respond, sigma, threatintel, tickets, ueba, accounts, aegis, ai, alerting, apps, auth, council, dashboard, demo, detections, grafana, harness, insights, intel, incident_ops, openappsec, patches, predict, remote, reports, response, soc_studio, timeline, triage, mailer, store, tools, watch, wazuh
+from . import aiquality, casebase, hunts, responders, jobs, handover, integrity, nlquery, reliability, respond, sigma, threatintel, tickets, ueba, accounts, aegis, ai, alerting, apps, auth, council, dashboard, demo, detections, grafana, harness, insights, intel, incident_ops, openappsec, patches, predict, remote, reports, response, soc_studio, timeline, triage, mailer, store, tools, watch, wazuh
 from .db import DATA_DIR, ROOT, audit, db, get_integration, get_setting, init_db, now, set_integration, set_setting
 from .secrets_store import decrypt, encrypt
 
@@ -207,11 +207,13 @@ class DecisionBody(BaseModel):
     server: str = Field(default="", max_length=80)
     ttl_hours: int | None = Field(default=None, ge=0, le=2160)
     on_expiry: str = Field(default="", pattern=r"^(|rollback|review|keep)$")
+    responder_id: int | None = None
 
 
 class IncidentPatch(BaseModel):
     status: str
     reason: str = Field(default="", max_length=500)
+    disposition: str = Field(default="", pattern=r"^(|true_positive|benign|false_positive|noise|duplicate)$")
 
 
 @app.get("/api/v1/health")
@@ -891,7 +893,7 @@ def incident_split(incident_id: int, body: dict = Body(...), user=User):
 def incident_update(incident_id: int, body: IncidentPatch, user=User):
     with db() as conn:
         try:
-            return triage.set_status(conn, incident_id, body.status, getattr(body, "reason", "") or "", user["username"])
+            return triage.set_status(conn, incident_id, body.status, body.reason or "", user["username"], body.disposition or "")
         except ValueError as exc:
             raise HTTPException(404 if "No such" in str(exc) else 422, str(exc))
 
@@ -933,7 +935,8 @@ def incident_respond(incident_id: int, body: dict = Body(...), user=User):
         try:
             ttl = body.get("ttl_hours")
             return response.run_action(conn, incident_id, str(body.get("action", "")), str(body.get("server", "")), user["username"],
-                                       ttl_hours=None if ttl in (None, "") else int(ttl), on_expiry=str(body.get("on_expiry") or "") or None)
+                                       ttl_hours=None if ttl in (None, "") else int(ttl), on_expiry=str(body.get("on_expiry") or "") or None,
+                                       target=str(body.get("target") or "")[:200])
         except ValueError as exc:
             raise HTTPException(400, str(exc))
 
@@ -1107,7 +1110,8 @@ def decide_approval(approval_id: int, body: DecisionBody, user=Admin):
         respond.chat_decided("AI request", approval_id, body.decision, user["username"], f"{row['action']} {row['target']}")
         if body.decision != "approved" or not body.execute:
             return {"ok": True, "executed": False, "note": "Decision recorded."}
-        result = respond.execute_approval(conn, approval_id, user["username"], body.server, body.ttl_hours, body.on_expiry or None)
+        result = respond.execute_approval(conn, approval_id, user["username"], body.server, body.ttl_hours, body.on_expiry or None,
+                                          responder_id=body.responder_id)
     return {"ok": True, **result}
 
 
@@ -1897,6 +1901,9 @@ def response_index(user=User):
         out["tickets"] = tickets.list_links(conn)
         out["ticketing"] = tickets.public_config(conn) if user["role"] == "admin" else {"providers": tickets.providers(conn)}
         out["servers"] = [s["name"] for s in remote.public_view(conn)["servers"] if s["enabled"]]
+        rs = responders.list_responders(conn)
+        out["responders"] = rs if user["role"] == "admin" else [{k: r[k] for k in ("id", "kind", "name", "label", "actions", "enabled")} for r in rs]
+        out["responder_kinds"] = responders.kinds()
         return out
 
 
@@ -2584,6 +2591,131 @@ def aegis_integrity_approve(body: dict = Body(...), user=Admin):
 def audit_verify(user=Admin):
     with db() as conn:
         return integrity.verify_audit_chain(conn)
+
+
+# ── Response connectors (EDR, identity, cloud) ──
+
+@app.post("/api/v1/responders")
+def responder_save(body: dict = Body(...), user=Admin):
+    try:
+        with db() as conn:
+            return responders.save(conn, body, user["username"])
+    except responders.ResponderError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.delete("/api/v1/responders/{rid}")
+def responder_delete(rid: int, user=Admin):
+    with db() as conn:
+        if not responders.delete(conn, rid, user["username"]):
+            raise HTTPException(404, "Connector not found")
+    return {"ok": True}
+
+
+@app.post("/api/v1/responders/{rid}/test")
+def responder_test(rid: int, user=Admin):
+    try:
+        with db() as conn:
+            return responders.test(conn, rid, user["username"])
+    except responders.ResponderError as exc:
+        raise HTTPException(404, str(exc)) from exc
+
+
+# ── AI quality, past cases, budget, hunts ──
+
+@app.get("/api/v1/ai/quality")
+def ai_quality(days: int = 90, system: bool = False, user=User):
+    with db() as conn:
+        out = aiquality.metrics(conn, store.clamp(days, 7, 365, 90), system)
+        out["providers"] = [{"id": r["id"], "name": r["name"], "model": r["model"], "is_active": bool(r["is_active"])}
+                            for r in conn.execute("SELECT id, name, model, is_active FROM ai_providers ORDER BY is_active DESC, name").fetchall()]
+        return out
+
+
+@app.put("/api/v1/ai/quality/config")
+def ai_quality_config(body: dict = Body(...), user=Admin):
+    with db() as conn:
+        return aiquality.save_config(conn, body, user["username"])
+
+
+@app.post("/api/v1/ai/quality/benchmark/stream")
+def ai_quality_benchmark(body: dict = Body(...), user=Admin):
+    with db() as conn:
+        pid = body.get("provider_id")
+        provider = _provider_or_404(conn, int(pid)) if pid else ai.active_provider(conn)
+        if not provider:
+            raise HTTPException(409, "No AI provider is active")
+        model = str(body.get("model") or "").strip()
+        if model:
+            provider = {**provider, "model": model[:120]}
+    n = store.clamp(body.get("n"), 1, 200, 20)
+    return _job_stream("benchmark", user, lambda: aiquality.run_benchmark(provider, n, user["username"]), f"{provider['name']} / {provider['model']}")
+
+
+@app.get("/api/v1/ai/quality/benchmarks/{run_id}")
+def ai_quality_bench_results(run_id: int, user=User):
+    with db() as conn:
+        return {"results": aiquality.bench_results(conn, run_id)}
+
+
+@app.get("/api/v1/incidents/{incident_id}/similar")
+def incident_similar(incident_id: int, user=User):
+    with db() as conn:
+        inc = store.get_incident(conn, incident_id)
+        if not inc:
+            raise HTTPException(404, "Incident not found")
+        return {"similar": casebase.similar(conn, incident=inc, k=5, exclude_id=incident_id)}
+
+
+@app.get("/api/v1/ai/budget")
+def ai_budget(user=User):
+    with db() as conn:
+        return ai.budget_status(conn)
+
+
+@app.put("/api/v1/ai/budget")
+def ai_budget_save(body: dict = Body(...), user=Admin):
+    with db() as conn:
+        ai.save_budget_config(conn, body, user["username"])
+        return ai.budget_status(conn)
+
+
+@app.get("/api/v1/hunts")
+def hunts_index(user=User):
+    with db() as conn:
+        return hunts.summary(conn)
+
+
+@app.put("/api/v1/hunts/config")
+def hunts_config(body: dict = Body(...), user=Admin):
+    with db() as conn:
+        return hunts.save_config(conn, body, user["username"])
+
+
+@app.post("/api/v1/hunts/run/stream")
+def hunts_run(body: dict = Body(default={}), user=Admin):
+    custom = str(body.get("hypothesis") or "")[:1000]
+    n = store.clamp(body.get("n"), 1, 6, 1)
+    return _job_stream("hunt", user, lambda: iter([{"type": "final", "result": hunts.run_batch(user["username"], n, custom)}]),
+                       custom[:60] or f"{n} hunt(s)")
+
+
+@app.post("/api/v1/hunts/retro")
+def hunts_retro(user=Admin):
+    with db() as conn:
+        return hunts.retro_hunt(conn)
+
+
+@app.get("/api/v1/reliability/config")
+def reliability_config_get(user=Admin):
+    with db() as conn:
+        return reliability.config(conn)
+
+
+@app.put("/api/v1/reliability/config")
+def reliability_config_put(body: dict = Body(...), user=Admin):
+    with db() as conn:
+        return reliability.save_config(conn, body, user["username"])
 
 
 app.mount("/static", StaticFiles(directory=WEB_DIR), name="static")

@@ -86,6 +86,14 @@ ON_EXPIRY = ("rollback", "review", "keep")
 LIVE = ("pending_approval", "applying", "active", "review", "rolling_back")
 
 
+def migrate(conn) -> None:
+    conn.executescript(SCHEMA)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(containments)")}
+    for col, decl in (("executor", "TEXT NOT NULL DEFAULT 'ssh'"), ("responder_id", "INTEGER"), ("undo_json", "TEXT NOT NULL DEFAULT '{}'")):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE containments ADD COLUMN {col} {decl}")
+
+
 def config(conn) -> dict:
     try:
         saved = json.loads(get_setting(conn, "response_config", "{}") or "{}")
@@ -150,15 +158,22 @@ def track(conn, *, incident_id, action: str, target: str, server: str, command_i
 
 
 def execute_approval(conn, approval_id: int, actor: str, server: str = "", ttl_hours: int | None = None,
-                     on_expiry: str | None = None) -> dict:
+                     on_expiry: str | None = None, responder_id: int | None = None) -> dict:
     """Carry out an approved AI containment proposal. Called after the approval row is marked approved."""
-    from . import aegis, remote, response, store, triage
+    from . import aegis, remote, response, responders, store, triage
     row = conn.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
     if not row:
         return {"executed": False, "note": "Approval not found."}
     action, target = row["action"], (row["target"] or "").strip()
     inc = store.get_incident(conn, row["incident_id"]) if row["incident_id"] else None
     ref = inc["ref"] if inc else f"approval #{approval_id}"
+    if not responder_id and action in ("isolate_host", "disable_account"):
+        options = responders.for_action(conn, action)
+        if len(options) == 1:
+            responder_id = options[0]["id"]
+    if responder_id and action in ("block_ip", "isolate_host", "disable_account"):
+        return execute_with_responder(conn, int(responder_id), action, target, actor, incident=inc, approval_id=approval_id,
+                                      ttl_hours=ttl_hours, on_expiry=on_expiry, reason=f"Approved AI containment ({ref}): {row['rationale'] or ''}"[:400])
     if action not in ("block_ip", "unblock_ip"):
         how = {"disable_account": "Disable or lock the account on the identity source, then force a password reset.",
                "isolate_host": "Move the host to a quarantine VLAN or apply a restrictive firewall policy, keeping management access.",
@@ -209,6 +224,8 @@ def list_containments(conn, include_ended: bool = True, limit: int = 200) -> lis
 
 def _start_undo(conn, c, actor: str, auto_approve: bool, why: str) -> dict:
     from . import remote
+    if (c["executor"] if "executor" in c.keys() else "ssh") not in ("ssh", "", None):
+        return _undo_connector(conn, c, actor, auto_approve, why)
     if not c["undo_command"]:
         return {"error": "This containment has no recorded undo."}
     result = remote.propose(conn, c["server"], c["undo_command"], f"Undo containment #{c['id']} ({c['action']} {c['target']}): {why}",
@@ -221,6 +238,51 @@ def _start_undo(conn, c, actor: str, auto_approve: bool, why: str) -> dict:
     conn.execute("UPDATE containments SET undo_command_id = ?, status = ?, note = ? WHERE id = ?",
                  (result["id"], "rolling_back" if auto_approve else "review", why[:500], c["id"]))
     return {"undo_command_id": result["id"]}
+
+
+def execute_with_responder(conn, rid: int, action: str, target: str, actor: str, *, incident=None, approval_id=None,
+                           ttl_hours=None, on_expiry=None, reason: str = "") -> dict:
+    """Run a containment through a vendor connector (EDR, identity provider, cloud) and track it for undo."""
+    from . import aegis, responders, triage
+    cfg = aegis.config(conn)
+    if action == "block_ip":
+        ok, why, _ = aegis.guard_proposal(conn, "block_ip", target)
+        if not ok:
+            return {"executed": False, "note": f"Approved, but AEGIS refused to execute it: {why}"}
+    elif cfg.get("enabled", True) and aegis.is_protected(conn, target, {**cfg, "protect_assets": False}):
+        # Isolating a host or disabling an account targets your own estate by design; only the explicit
+        # "never touch" list applies here, the human approval is the control.
+        return {"executed": False, "note": f"Approved, but {target} is on the AEGIS protected-targets list, so nothing was run."}
+    try:
+        res = responders.execute(conn, rid, action, target, reason, actor)
+    except responders.ResponderError as exc:
+        if incident:
+            triage._note(conn, incident["id"], "action", actor, f"**{action.replace('_', ' ')} → `{target}` failed:** {exc}")
+        return {"executed": False, "note": f"Approved, but the connector failed: {exc}"}
+    cid = track(conn, incident_id=incident["id"] if incident else None, action=action, target=target, server=res["name"], command_id=None,
+                undo_command="", actor=actor, ttl_hours=ttl_hours, on_expiry=on_expiry, approval_id=approval_id)
+    c = conn.execute("SELECT ttl_hours, on_expiry FROM containments WHERE id = ?", (cid,)).fetchone()
+    conn.execute("UPDATE containments SET executor = ?, responder_id = ?, undo_json = ?, status = 'active', expires_at = ?, note = ? WHERE id = ?",
+                 (res["kind"], rid, json.dumps(res["undo"]), _later(c["ttl_hours"]) if c["on_expiry"] != "keep" else "", res["detail"][:500], cid))
+    if incident:
+        triage._note(conn, incident["id"], "action", actor, f"Executed **{action.replace('_', ' ')}** for `{target}` via {res['name']}: {res['detail']} (containment #{cid}).")
+    audit(conn, actor, "response.execute_connector", {"approval_id": approval_id, "responder": rid, "containment_id": cid})
+    return {"executed": True, "containment_id": cid, "server": res["name"], "note": f"{res['detail']} (containment #{cid})."}
+
+
+def _undo_connector(conn, c, actor: str, auto_approve: bool, why: str) -> dict:
+    from . import responders
+    if not auto_approve:
+        conn.execute("UPDATE containments SET status = 'review', note = ? WHERE id = ?", (why[:500], c["id"]))
+        return {"review": True}
+    try:
+        detail = responders.undo(conn, c["responder_id"], c["action"], json.loads(c["undo_json"] or "{}"), actor)
+    except responders.ResponderError as exc:
+        conn.execute("UPDATE containments SET status = 'rollback_failed', ended_at = ?, note = ? WHERE id = ?", (now(), str(exc)[:500], c["id"]))
+        _notify(conn, f"Rollback failed for containment #{c['id']}", f"Undo of {c['action']} {c['target']} via {c['server']} failed: {exc}", "critical")
+        return {"error": str(exc)}
+    conn.execute("UPDATE containments SET status = 'rolled_back', ended_at = ?, note = ? WHERE id = ?", (now(), f"{why}. {detail}"[:500], c["id"]))
+    return {"undone": True, "detail": detail}
 
 
 def undo_now(conn, containment_id: int, actor: str) -> dict:

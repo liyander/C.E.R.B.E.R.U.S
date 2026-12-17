@@ -175,6 +175,13 @@
         fails = 0;
         r.events.forEach(feed);
         if (r.done) ended = true;
+        if (ended && r.job && r.job.continued_by) {
+          // The server restarted mid-run and resumed it from its checkpoint as a new job: follow it.
+          jobId = r.job.continued_by; seq = -1; ended = false;
+          toast('The server restarted; the run resumed from its last checkpoint.');
+          continue;
+        }
+        if (ended && r.job && r.job.status === 'interrupted') toast('The server restarted and this run was interrupted. Resume it from its run page.', true);
       } catch (err) {
         if (handlerErr) throw err;
         if (++fails > 40) throw new Error('Lost contact with the server. The run may still finish; check the run list.');
@@ -194,12 +201,13 @@
   }
   const fail = (err) => toast(err.message || String(err), true);
 
-  function confirmDialog({ title, text, ok = 'Confirm', danger = false, note = false, input = null }) {
+  function confirmDialog({ title, text, ok = 'Confirm', danger = false, note = false, input = null, select = null }) {
     return new Promise((resolve) => {
       const d = document.createElement('dialog');
       d.className = 'modal';
       d.innerHTML = `<form method="dialog"><h3>${esc(title)}</h3><p>${esc(text)}</p>
         ${input !== null ? `<input type="text" value="${esc(input)}" maxlength="120" aria-label="${esc(title)}">` : ''}
+        ${select ? `<label class="fl"><span>${esc(select.label)}</span><select name="pick">${select.options.map(([v, l]) => `<option value="${esc(v)}" ${v === select.value ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select>${select.hint ? `<small class="muted">${esc(select.hint)}</small>` : ''}</label>` : ''}
         ${note ? '<textarea placeholder="Optional note for the audit log" maxlength="1000"></textarea>' : ''}
         <div class="row end"><button type="button" class="btn" data-cancel>Cancel</button>
         <button class="btn ${danger ? 'danger-solid' : 'primary'}" value="yes">${esc(ok)}</button></div></form>`;
@@ -209,7 +217,8 @@
       d.addEventListener('close', () => {
         const area = $('textarea', d);
         const field = $('input', d);
-        resolve(d.returnValue === 'yes' ? { note: area ? area.value.trim() : '', value: field ? field.value.trim() : '' } : false);
+        const pick = $('select[name=pick]', d);
+        resolve(d.returnValue === 'yes' ? { note: area ? area.value.trim() : '', value: field ? field.value.trim() : '', pick: pick ? pick.value : '' } : false);
         d.remove();
       });
       d.showModal();
@@ -451,7 +460,7 @@
 
   const NAV = [
     ['', [['dashboard', 'Dashboard', 'grid'], ['overview', 'Overview', 'home']]],
-    ['Investigate', [['console', 'Enforcer console', 'chat'], ['harness', 'AI Harness', 'cpu'], ['council', 'AI Council', 'users'], ['aegis', 'AI Defense', 'shield'], ['detections', 'Detection & MITRE', 'radar'], ['timeline', 'Timeline', 'clock'], ['incidents', 'Incidents', 'alert'], ['queue', 'Queue', 'inbox'], ['events', 'Events', 'list'], ['ip', 'IP lookup', 'globe'], ['approvals', 'Approvals', 'check'], ['response', 'Response', 'shield'], ['oncall', 'On-call', 'bell']]],
+    ['Investigate', [['console', 'Enforcer console', 'chat'], ['harness', 'AI Harness', 'cpu'], ['ai-quality', 'AI quality', 'gauge'], ['hunts', 'Threat hunts', 'radar'], ['council', 'AI Council', 'users'], ['aegis', 'AI Defense', 'shield'], ['detections', 'Detection & MITRE', 'radar'], ['timeline', 'Timeline', 'clock'], ['incidents', 'Incidents', 'alert'], ['queue', 'Queue', 'inbox'], ['events', 'Events', 'list'], ['ip', 'IP lookup', 'globe'], ['approvals', 'Approvals', 'check'], ['response', 'Response', 'shield'], ['oncall', 'On-call', 'bell']]],
     ['Monitor', [['watch', 'AI watch', 'eye'], ['handover', 'Shift handover', 'inbox'], ['threat-map', 'Attack Graph & Map', 'globe'], ['forecast', 'Attack forecast', 'radar'], ['logs', 'Logs', 'terminal'], ['infrastructure', 'Infrastructure', 'activity'], ['assets', 'Assets', 'server'],
       ['risk', 'Asset risk', 'shield'], ['vulns', 'Vulnerability priority', 'layers'], ['patches', 'Patch plan', 'tool'], ['compliance', 'Compliance & Ops', 'gauge']]],
     ['Administer', [['users', 'Users', 'users', true], ['announcements', 'Announcements', 'megaphone', true],
@@ -1176,11 +1185,13 @@
     return `<div class="act-row"><div class="act-text"><b>${esc(a.label || a.text)}</b>${a.about ? `<small>${esc(a.about)}</small>` : ''}
         ${disabled ? '<small class="act-warn">No server is registered that can do this. Add one under Servers.</small>' : ''}</div>
       <div class="act-do">${needsServer ? serverSelect(a) : ''}${a.action === 'block_ip' && !disabled ? ttlSelect() : ''}
+        ${a.responders && a.responders.length && a.needs_server === false ? `<input class="act-target" value="${esc(a.target || '')}" placeholder="${a.action === 'isolate_host' ? 'host name, IP or instance id' : 'user name or email'}" aria-label="Target" style="width:190px">` : ''}
         <button class="btn sm ${a.executable === false ? '' : 'primary'}" ${dataAct} data-id="${id}" ${disabled ? 'disabled' : ''}>${a.executable === false ? 'Record' : a.risk === 'read-only' ? 'Run (read-only)' : 'Propose'}</button></div></div>`;
   }
 
   async function incidentDetail(id) {
-    const [i, rsp] = await Promise.all([api(`/incidents/${id}`), api(`/incidents/${id}/response`).catch(() => null)]);
+    const [i, rsp, sim] = await Promise.all([api(`/incidents/${id}`), api(`/incidents/${id}/response`).catch(() => null),
+      api(`/incidents/${id}/similar`).catch(() => ({ similar: [] }))]);
     const team = state.queueTeam || [];
     const statuses = ['open', 'investigating', 'contained', 'resolved', 'false_positive'];
     const meta = i.priority_meta || {};
@@ -1248,6 +1259,7 @@
       `<div class="split">
         <div class="stack">
           ${verdictCard}
+          ${similarCasesCard(sim.similar || [])}
           <div class="card card-pad"><h2>AI assessment</h2>
             <div id="summary" style="margin-top:10px">${i.summary ? `${md(i.summary)}<div class="muted small" style="margin-top:10px">${esc(i.summary_meta)}</div>`
               : '<span class="muted">Not investigated yet. The analyst will pull this timeline and related activity, then report facts, assessment and unknowns.</span>'}</div></div>
@@ -2601,7 +2613,7 @@
           <td>${p.incident_id ? `<a class="ref" href="#/incidents/${p.incident_id}">INC-${String(p.incident_id).padStart(4, '0')}</a><div class="muted">${esc(p.incident_title || '')}</div>` : '—'}</td>
           <td class="wrap">${esc(p.rationale)}${p.decision_note ? `<div class="muted small">Note: ${esc(p.decision_note)}</div>` : ''}</td>
           <td>${statusBadge(p.status)}${p.decided_by ? `<div class="muted small">${esc(p.decided_by)} · ${fmtTime(p.decided_at)}</div>` : `<div class="muted small">expires ${fmtTime(p.expires_at)}</div>`}</td>
-          <td class="nowrap">${p.status === 'pending' && !isAdmin() ? '<span class="muted small">Waiting for an admin</span>' : ''}${p.status === 'pending' && isAdmin() ? `<button class="btn sm primary" data-action="decide" data-id="${p.id}" data-decision="approved" data-exec="${['block_ip', 'unblock_ip'].includes(p.action) ? 1 : ''}" data-label="${esc(p.action)} → ${esc(p.target)}">${['block_ip', 'unblock_ip'].includes(p.action) ? 'Approve &amp; run' : 'Approve'}</button>
+          <td class="nowrap">${p.status === 'pending' && !isAdmin() ? '<span class="muted small">Waiting for an admin</span>' : ''}${p.status === 'pending' && isAdmin() ? `<button class="btn sm primary" data-action="decide" data-id="${p.id}" data-decision="approved" data-exec="${['block_ip', 'unblock_ip', 'isolate_host', 'disable_account'].includes(p.action) ? 1 : ''}" data-act="${esc(p.action)}" data-label="${esc(p.action)} → ${esc(p.target)}">${['block_ip', 'unblock_ip'].includes(p.action) ? 'Approve &amp; run' : 'Approve'}</button>
             <button class="btn sm" data-action="decide" data-id="${p.id}" data-decision="denied" data-label="${esc(p.action)} → ${esc(p.target)}">Deny</button>` : ''}</td></tr>`).join('')}
       </table></div></div>` : empty('Nothing waiting', 'When the analyst recommends containment, the request appears here.', '', 'check')}`);
   };
@@ -4119,7 +4131,7 @@ Authorization: Bearer &lt;token&gt;
     const d = await api('/response');
     state.responseData = d;
     const admin = isAdmin();
-    const TABS = ['containments', 'playbooks', 'runs', 'tickets', 'settings'];
+    const TABS = ['containments', 'connectors', 'playbooks', 'runs', 'tickets', 'settings'];
     const tab = TABS.includes(params.get('tab')) ? params.get('tab') : 'containments';
     const live = d.containments.filter((c) => CONT_LIVE.has(c.status));
     const soon = live.filter((c) => c.status === 'active' && c.expires_at && new Date(c.expires_at) - Date.now() < 86400e3).length;
@@ -4132,7 +4144,7 @@ Authorization: Bearer &lt;token&gt;
       <div class="card stat kpi still t-${openRuns ? 'high' : 'ok'}"><div class="kpi-top"><span>Approval chains</span><div class="ico">${icon('play', 16)}</div></div><b>${openRuns}</b><small>running or waiting for a step</small></div>
       <div class="card stat kpi still"><div class="kpi-top"><span>Open tickets</span><div class="ico">${icon('inbox', 16)}</div></div><b>${openTickets}</b><small>${esc((d.ticketing.providers || []).join(', ') || 'no ticketing connected')}</small></div></div>`;
     const t = (id, ic, label, cnt) => `<a class="${tab === id ? 'on' : ''}" href="#/response?tab=${id}">${icon(ic, 15)}<span>${label}</span>${cnt === undefined ? '' : `<span class="ht-cnt">${cnt}</span>`}</a>`;
-    const tabs = `<nav class="harness-tabs" aria-label="Response sections">${t('containments', 'shield', 'Containments', live.length)}${t('playbooks', 'layers', 'Learned playbooks', d.playbooks.length)}
+    const tabs = `<nav class="harness-tabs" aria-label="Response sections">${t('containments', 'shield', 'Containments', live.length)}${t('connectors', 'plug', 'Connectors', (d.responders || []).length)}${t('playbooks', 'layers', 'Learned playbooks', d.playbooks.length)}
       ${t('runs', 'play', 'Approval chains', d.runs.length)}${t('tickets', 'inbox', 'Ticketing', d.tickets.length)}${t('settings', 'tool', 'Settings')}</nav>`;
     let body = '';
     if (tab === 'containments') {
@@ -4142,6 +4154,8 @@ Authorization: Bearer &lt;token&gt;
         + (d.containments.length ? `<div class="card"><div class="table-scroll"><table><tr><th>#</th><th>Action</th><th>Incident</th><th>Status</th><th>Time limit</th><th></th></tr>
           ${d.containments.map((c) => containmentRow(c, admin)).join('')}</table></div></div>`
           : empty('No containments yet', 'Blocks approved from incidents, playbooks or AI approvals appear here with their time limit and undo.', '', 'shield'));
+    } else if (tab === 'connectors') {
+      body = connectorsTab(d, admin);
     } else if (tab === 'playbooks') {
       body = `<section class="card card-pad" style="margin-bottom:18px"><h2>Playbooks learned from your own cases</h2><p class="muted small" style="margin:4px 0 0">
         When an incident is resolved, CERBERUS turns the response steps that actually ran into a draft playbook${d.config.ai_refine_playbooks ? ', tidied by the AI' : ''}. Similar later incidents reinforce it instead of creating duplicates.
@@ -4230,7 +4244,7 @@ Authorization: Bearer &lt;token&gt;
         <h3>${esc(p.action.replace('_', ' '))} <span class="mono">${esc(p.target)}</span></h3>
         ${p.incident_id ? `<a class="link small" href="#/incidents/${p.incident_id}">INC-${String(p.incident_id).padStart(4, '0')} · ${esc((p.incident_title || '').slice(0, 70))}</a>` : ''}
         <p class="small">${esc(p.rationale || '')}</p>
-        ${admin ? `<div class="oc-actions"><button class="btn primary" data-action="decide" data-id="${p.id}" data-decision="approved" data-exec="${exec ? 1 : ''}" data-act="${esc(p.action)}" data-label="${esc(p.action)} → ${esc(p.target)}">${icon('check', 16)} Approve${exec ? ' & run' : ''}</button>
+        ${admin ? `<div class="oc-actions"><button class="btn primary" data-action="decide" data-id="${p.id}" data-decision="approved" data-exec="${['block_ip', 'unblock_ip', 'isolate_host', 'disable_account'].includes(p.action) ? 1 : ''}" data-act="${esc(p.action)}" data-label="${esc(p.action)} → ${esc(p.target)}">${icon('check', 16)} Approve${exec ? ' & run' : ''}</button>
           <button class="btn" data-action="decide" data-id="${p.id}" data-decision="denied" data-label="${esc(p.action)} → ${esc(p.target)}">${icon('close', 16)} Deny</button></div>` : '<p class="muted small">Waiting for an admin.</p>'}</article>`;
     }).join('');
     const cmds = d.commands.map((c) => `<article class="oc-card" id="cmd-${c.id}"><div class="oc-top"><span class="badge ${c.risk === 'read-only' ? 'info' : c.risk === 'disruptive' ? 'critical' : 'high'}">${esc(c.risk)}</span><span class="muted small">${esc(c.server)} · ${ago(c.created_at)}</span></div>
@@ -4362,16 +4376,17 @@ Authorization: Bearer &lt;token&gt;
   }
 
   // Approve-and-execute dialog for AI containment approvals.
-  function execDialog({ label, servers, cfg }) {
+  function execDialog({ label, servers, cfg, responders = [] }) {
     return new Promise((resolve) => {
       const dl = document.createElement('dialog');
       dl.className = 'modal';
       const def = cfg.default_server || (servers.length === 1 ? servers[0] : '');
       dl.innerHTML = `<form method="dialog"><h3>Approve and run?</h3><p class="mono">${esc(label)}</p>
-        <label class="fl"><span>Run on server</span><select name="server">${servers.length ? '' : '<option value="">No server allows changes</option>'}${servers.map((s) => `<option ${s === def ? 'selected' : ''}>${esc(s)}</option>`).join('')}</select></label>
+        ${responders.length ? `<label class="fl"><span>Run via</span><select name="via">${servers.length ? '<option value="">SSH on a server (firewall)</option>' : ''}${responders.map((x, k) => `<option value="${x.id}" ${k === 0 && !servers.length ? 'selected' : ''}>${esc(x.name)} · ${esc(x.label)}</option>`).join('')}</select></label>` : ''}
+        <label class="fl" ${servers.length ? '' : 'hidden'}><span>Run on server</span><select name="server">${servers.length ? '' : '<option value="">No server allows changes</option>'}${servers.map((s) => `<option ${s === def ? 'selected' : ''}>${esc(s)}</option>`).join('')}</select></label>
         <div class="row" style="margin-top:8px"><label class="fl"><span>Time limit</span><select name="ttl">${TTL_CHOICES.map(([v, t]) => `<option value="${v}">${v === '' ? `Default (${cfg.default_ttl_hours ? cfg.default_ttl_hours + 'h' : 'none'})` : t}</option>`).join('')}</select></label>
           <label class="fl"><span>Then</span><select name="exp"><option value="">Default (${esc(EXPIRY_TEXT[cfg.on_expiry] || cfg.on_expiry)})</option><option value="rollback">Roll back</option><option value="review">Ask for review</option><option value="keep">Keep</option></select></label></div>
-        <label class="row small" style="gap:6px;margin-top:8px"><input type="checkbox" name="exec" checked ${servers.length ? '' : 'disabled'}> Run it now (otherwise only record the approval)</label>
+        <label class="row small" style="gap:6px;margin-top:8px"><input type="checkbox" name="exec" checked ${servers.length || responders.length ? '' : 'disabled'}> Run it now (otherwise only record the approval)</label>
         <textarea name="note" placeholder="Optional note for the audit log" maxlength="1000"></textarea>
         <div class="row end"><button type="button" class="btn" data-cancel>Cancel</button><button class="btn primary" value="yes">Approve</button></div></form>`;
       document.body.appendChild(dl);
@@ -4379,13 +4394,211 @@ Authorization: Bearer &lt;token&gt;
       $('[data-cancel]', dl).addEventListener('click', () => dl.close('no'));
       f.addEventListener('submit', (e) => { e.preventDefault(); dl.close('yes'); });
       dl.addEventListener('close', () => {
-        resolve(dl.returnValue === 'yes' ? { note: f.note.value.trim(), server: f.server.value, execute: f.exec.checked && !!f.server.value,
-          ttl_hours: f.ttl.value === '' ? null : Number(f.ttl.value), on_expiry: f.exp.value } : false);
+        const via = f.via ? Number(f.via.value) || null : null;
+        resolve(dl.returnValue === 'yes' ? { note: f.note.value.trim(), server: via ? '' : f.server.value, execute: f.exec.checked && (!!via || !!f.server.value),
+          ttl_hours: f.ttl.value === '' ? null : Number(f.ttl.value), on_expiry: f.exp.value, responder_id: via } : false);
         dl.remove();
       });
       dl.showModal();
     });
   }
+
+  // ───────────── Dispositions, similar cases, connectors ─────────────
+  const DISPOSITION_CHOICES = [['', 'Not sure (leave unlabelled)'], ['true_positive', 'True positive: real attack or policy violation'], ['benign', 'Benign: expected or authorised activity'],
+    ['false_positive', 'False positive: the detection was wrong'], ['noise', 'Noise: background scanning, no impact'], ['duplicate', 'Duplicate of another incident']];
+  const DISPOSITION_LABEL = { true_positive: 'true positive', benign: 'benign', false_positive: 'false positive', noise: 'noise', duplicate: 'duplicate' };
+  const dispositionSelect = (value) => ({ label: 'How did it turn out?', options: DISPOSITION_CHOICES, value,
+    hint: 'This label is how CERBERUS measures and improves AI triage accuracy.' });
+
+  function similarCasesCard(list) {
+    if (!list.length) return '';
+    return `<div class="card card-pad"><div class="section-head"><h2>Similar past cases</h2><span class="muted small">how your team closed them</span></div>
+      <div style="margin-top:8px">${list.map((c) => `<div class="row" style="padding:7px 0;border-top:1px solid var(--line);gap:8px;align-items:flex-start">
+        <a class="ref" href="#/incidents/${c.id}">${esc(c.ref)}</a>
+        <div style="flex:1;min-width:0"><div class="wrap">${esc(c.title)}</div>${c.close_reason ? `<div class="muted small">${esc(c.close_reason.slice(0, 160))}</div>` : ''}</div>
+        ${c.disposition ? `<span class="badge ${c.disposition === 'true_positive' ? 'high' : 'low'}">${esc(DISPOSITION_LABEL[c.disposition] || c.disposition)}</span>` : statusBadge(c.status)}
+        <span class="muted small" title="Similarity">${Math.round(c.score * 100)}%</span></div>`).join('')}</div>
+      <p class="muted small" style="margin:8px 0 0">AI triage sees these too, so it learns from how similar incidents really ended.</p></div>`;
+  }
+
+  function responderFields(kind, existing) {
+    const k = (state.responseData.responder_kinds || []).find((x) => x.kind === kind);
+    if (!k) return '';
+    const cfg = (existing && existing.config) || {};
+    return k.fields.map((f) => `<label class="fl"><span>${esc(f.label)}</span><input name="cfg_${esc(f.name)}" type="${f.secret ? 'password' : 'text'}" autocomplete="off"
+      value="${f.secret ? '' : esc(cfg[f.name] ?? f.default ?? '')}" placeholder="${esc(f.secret && cfg[`has_${f.name}`] ? '•••••• saved — leave blank to keep' : (f.default || ''))}"></label>`).join('');
+  }
+
+  function connectorsTab(d, admin) {
+    const list = d.responders || [];
+    const kinds = d.responder_kinds || [];
+    const ACT = { isolate_host: 'isolate host', disable_account: 'disable account', block_ip: 'block IP' };
+    const rows = list.map((r) => `<tr><td><b>${esc(r.name)}</b><div class="muted small">${esc(r.label)}</div></td>
+      <td>${r.actions.map((a) => `<span class="badge">${esc(ACT[a] || a)}</span>`).join(' ')}</td>
+      <td>${r.enabled ? '<span class="badge ok">on</span>' : '<span class="badge">off</span>'}</td>
+      <td class="small">${r.last_test ? `${ago(r.last_test)}${r.last_error ? `<div class="danger-text">${esc(r.last_error.slice(0, 120))}</div>` : ' <span class="badge ok">ok</span>'}` : '<span class="muted">never tested</span>'}</td>
+      <td class="nowrap">${admin ? `<button class="btn sm" data-action="responder-test" data-id="${r.id}">Test</button>
+        <button class="btn sm ghost" data-action="responder-edit" data-id="${r.id}">Edit</button>
+        <button class="btn sm ghost" data-action="responder-delete" data-id="${r.id}" data-name="${esc(r.name)}">${icon('trash', 13)}</button>` : ''}</td></tr>`).join('');
+    const first = kinds[0] ? kinds[0].kind : '';
+    const form = admin ? `<section class="card card-pad" style="margin-top:18px"><h2 id="responder-form-title">Add a connector</h2>
+      <p class="muted small" style="margin:4px 0 12px">Secrets are encrypted at rest and never shown again. Every connector action still needs a human approval, gets a time limit and records how to undo it.</p>
+      <form data-form="responder-save"><input type="hidden" name="rid" value="">
+        <div class="form-grid"><label class="fl"><span>Type</span><select name="kind" data-change="responder-kind">${kinds.map((k) => `<option value="${esc(k.kind)}">${esc(k.label)} (${k.actions.map((a) => ACT[a] || a).join(', ')})</option>`).join('')}</select></label>
+          <label class="fl"><span>Name</span><input name="rname" placeholder="e.g. Production Okta" maxlength="80"></label></div>
+        <div class="form-grid" id="responder-fields" style="margin-top:8px">${responderFields(first)}</div>
+        <div class="row" style="margin-top:12px"><button class="btn primary">${icon('check', 15)} Save connector</button><button type="button" class="btn ghost" data-action="responder-new">Clear</button></div>
+        <div class="form-error"></div></form></section>` : '';
+    return `<section class="card card-pad" style="margin-bottom:18px"><h2>Contain beyond the firewall</h2><p class="muted small" style="margin:4px 0 0">
+      Connect your EDR, identity provider or cloud so approved containment actually happens: isolate a host in CrowdStrike or Defender, suspend an account in Entra ID or Okta,
+      deny an address in an AWS network ACL or move an EC2 instance into a quarantine security group. Undo restores exactly what was changed.</p></section>`
+      + (rows ? `<div class="card"><div class="table-scroll"><table><tr><th>Connector</th><th>Can</th><th>State</th><th>Last test</th><th></th></tr>${rows}</table></div></div>`
+        : empty('No connectors yet', admin ? 'Add one below.' : 'An admin can add EDR, identity and cloud connectors.', '', 'plug')) + form;
+  }
+
+  // ───────────── AI quality: accuracy, benchmarks, budget ─────────────
+  const pctCell = (v) => (v === null || v === undefined ? '<span class="muted">—</span>' : `${v}%`);
+  const scoreTable = (rows, keyLabel) => (rows.length ? `<div class="table-scroll"><table><tr><th>${keyLabel}</th><th data-sort="num">Labelled</th><th data-sort="num">Accuracy</th><th data-sort="num">Precision</th><th data-sort="num">Recall</th><th data-sort="num">Exact</th></tr>
+    ${rows.map((r) => `<tr><td class="mono wrap">${esc(r.key)}</td><td data-v="${r.n}">${r.n}</td><td data-v="${r.accuracy ?? -1}">${pctCell(r.accuracy)}</td><td data-v="${r.precision ?? -1}">${pctCell(r.precision)}</td>
+      <td data-v="${r.recall ?? -1}">${pctCell(r.recall)}</td><td data-v="${r.exact ?? -1}">${pctCell(r.exact)}</td></tr>`).join('')}</table></div>` : '<p class="muted small">No labelled verdicts yet.</p>');
+
+  views['ai-quality'] = async ({ params }) => {
+    const days = Number(params.get('days')) || 90;
+    const TABS = ['accuracy', 'benchmarks', 'budget', 'settings'];
+    const tab = TABS.includes(params.get('tab')) ? params.get('tab') : 'accuracy';
+    const [q, b] = await Promise.all([api(`/ai/quality?days=${days}`), api('/ai/budget')]);
+    state.aiq = q;
+    const admin = isAdmin();
+    const o = q.overall;
+    const t = (id, ic, label) => `<a class="${tab === id ? 'on' : ''}" href="#/ai-quality?tab=${id}&days=${days}">${icon(ic, 15)}<span>${label}</span></a>`;
+    const tabs = `<nav class="harness-tabs" aria-label="AI quality sections">${t('accuracy', 'gauge', 'Accuracy')}${t('benchmarks', 'play', 'Benchmarks')}${t('budget', 'activity', 'Token budget')}${t('settings', 'tool', 'Settings')}</nav>`;
+    const dr = q.drift;
+    const banner = dr.alert ? `<div class="callout warn" style="margin-bottom:14px"><b>Accuracy drift:</b> the last 7 days scored ${dr.recent.accuracy}% against ${dr.baseline.accuracy}% before (−${dr.drop_pts} points). Check the misses below, the model in use and recent rule changes.</div>` : '';
+    let body = '';
+    if (tab === 'accuracy') {
+      const kpi = (label, v, sub, tone) => `<div class="card stat kpi still t-${tone}"><div class="kpi-top"><span>${label}</span><div class="ico">${icon('gauge', 16)}</div></div><b>${v === null || v === undefined ? '—' : `${v}%`}</b><small>${sub}</small></div>`;
+      const tone = (v, good, ok) => (v === null || v === undefined ? 'ok' : v >= good ? 'ok' : v >= ok ? 'medium' : 'high');
+      const kpis = `<div class="stats app-stats" style="--n:4">
+        ${kpi('Accuracy', o.accuracy, `${o.n} labelled incident${o.n === 1 ? '' : 's'}`, tone(o.accuracy, 85, 70))}
+        ${kpi('Recall (threats caught)', o.recall, `${o.fn} confirmed attack${o.fn === 1 ? '' : 's'} called benign or noise`, tone(o.recall, 90, 75))}
+        ${kpi('Precision', o.precision, `${o.fp} false alarm${o.fp === 1 ? '' : 's'}`, tone(o.precision, 80, 60))}
+        ${kpi('Exact agreement', o.exact, 'verdict matches the analyst label exactly', tone(o.exact, 75, 55))}</div>`;
+      const VERD = ['malicious', 'suspicious', 'benign', 'noise'];
+      const DISP = ['true_positive', 'benign', 'false_positive', 'noise'];
+      const conf = `<div class="table-scroll"><table><tr><th>AI said ↓ / analyst said →</th>${DISP.map((x) => `<th>${esc(DISPOSITION_LABEL[x])}</th>`).join('')}</tr>
+        ${VERD.map((v) => `<tr><td>${verdictBadge(v)}</td>${DISP.map((x) => { const n = (q.confusion[v] || {})[x] || 0; const bad = n && ((['malicious', 'suspicious'].includes(v)) !== (x === 'true_positive'));
+          return `<td style="${n ? `font-weight:600;${bad ? 'color:var(--bad)' : ''}` : 'color:var(--muted)'}">${n}</td>`; }).join('')}</tr>`).join('')}</table></div>`;
+      const wmax = Math.max(1, ...q.weeks.map((w) => w.n));
+      const trend = `<div class="table-scroll"><table><tr><th>Week of</th><th>Labelled</th><th>Accuracy</th><th>Recall</th></tr>${q.weeks.filter((w) => w.n).map((w) => `<tr><td class="nowrap">${esc(w.week_start)}</td>
+        <td><span style="display:inline-block;height:8px;width:${Math.round(60 * w.n / wmax)}px;background:var(--accent);border-radius:4px;margin-right:6px"></span>${w.n}</td><td>${pctCell(w.accuracy)}</td><td>${pctCell(w.recall)}</td></tr>`).join('') || '<tr><td colspan="4" class="muted">No labelled verdicts in this period.</td></tr>'}</table></div>`;
+      const misses = q.misses.length ? `<div class="table-scroll"><table><tr><th>Incident</th><th>AI said</th><th>Model</th><th>When</th></tr>${q.misses.map((m) => `<tr class="clickable" data-href="#/incidents/${m.incident_id}">
+        <td class="wrap"><b>INC-${String(m.incident_id).padStart(4, '0')}</b> ${esc(m.title || '')}</td><td>${verdictBadge(m.verdict, m.confidence)}</td><td class="mono small">${esc(m.model)}</td><td class="nowrap">${agoCell(m.ts)}</td></tr>`).join('')}</table></div>`
+        : '<p class="muted small">No confirmed attack was called benign or noise in this period.</p>';
+      const range = `<div class="tabs">${[30, 90, 180, 365].map((n) => `<a href="#/ai-quality?tab=accuracy&days=${n}" class="${n === days ? 'on' : ''}">${n} days</a>`).join('')}</div>`;
+      body = `${banner}${kpis}
+        ${q.closed_unlabelled ? `<div class="callout info" style="margin:14px 0">${q.closed_unlabelled} closed incident(s) in this period have no disposition. Choosing one when you close an incident makes these numbers more reliable.</div>` : ''}
+        <div class="section-head" style="margin-top:18px"><h2>Breakdown</h2>${range}</div>
+        <div class="split"><div class="stack"><div class="card card-pad"><h2>By model</h2>${scoreTable(q.by_model, 'Model')}</div>
+            <div class="card card-pad"><h2>By prompt version</h2><p class="muted small" style="margin:2px 0 8px">+skill: a trusted playbook was in the prompt. +cases: similar past cases were.</p>${scoreTable(q.by_prompt, 'Prompt')}</div>
+            <div class="card card-pad"><h2>By skill</h2>${scoreTable(q.by_skill, 'Skill')}</div></div>
+          <div class="stack"><div class="card card-pad"><h2>Confusion matrix</h2>${conf}</div>
+            <div class="card card-pad"><h2>By stated confidence</h2>${scoreTable(q.by_confidence, 'Confidence')}</div>
+            <div class="card card-pad"><h2>Weekly trend</h2>${trend}</div></div></div>
+        <div class="card card-pad" style="margin-top:18px"><h2>Misses that matter</h2><p class="muted small" style="margin:2px 0 8px">Confirmed attacks the AI called benign or noise.</p>${misses}</div>`;
+    } else if (tab === 'benchmarks') {
+      const runs = q.benchmarks || [];
+      const provs = q.providers || [];
+      body = `${admin ? `<section class="card card-pad" style="margin-bottom:18px"><h2>Benchmark a model on your own incidents</h2>
+        <p class="muted small" style="margin:4px 0 12px">Replays triage on incidents your analysts labelled and scores the answers. Nothing is changed; past cases are only those closed before each incident, so there is no hindsight.</p>
+        <form data-form="bench-run"><div class="form-grid"><label class="fl"><span>Provider</span><select name="provider_id">${provs.map((p) => `<option value="${p.id}">${esc(p.name)}${p.is_active ? ' (active)' : ''}</option>`).join('') || '<option value="">No provider configured</option>'}</select></label>
+          <label class="fl"><span>Model (blank = provider default)</span><input name="model" placeholder="${esc((provs[0] || {}).model || '')}"></label>
+          <label class="fl"><span>Incidents</span><input type="number" name="n" min="1" max="200" value="20"></label></div>
+          <div class="row" style="margin-top:12px"><button class="btn primary">${icon('play', 15)} Run benchmark</button></div><div id="bench-progress" class="muted small" style="margin-top:8px"></div><div class="form-error"></div></form></section>` : ''}
+        ${runs.length ? `<div class="card"><div class="table-scroll"><table><tr><th>#</th><th>When</th><th>Model</th><th>Prompt</th><th>Done</th><th>Accuracy</th><th>Recall</th><th>Precision</th><th>Exact</th><th>Tokens</th><th></th></tr>
+          ${runs.map((r) => `<tr><td>${r.id}</td><td class="nowrap">${agoCell(r.ts)}</td><td><b>${esc(r.provider)}</b><div class="mono small muted">${esc(r.model)}</div></td><td class="mono small">${esc(r.prompt_version)}</td>
+            <td>${r.done}/${r.n}${r.errors ? ` <span class="danger-text small">${r.errors} err</span>` : ''}</td><td>${pctCell(r.accuracy)}</td><td>${pctCell(r.recall)}</td><td>${pctCell(r.precision)}</td><td>${pctCell(r.exact_pct)}</td>
+            <td>${fmtNum(r.tokens || 0)}</td><td><button class="btn sm ghost" data-action="bench-view" data-id="${r.id}">Details</button></td></tr>`).join('')}</table></div></div><div id="bench-detail"></div>`
+          : empty('No benchmarks yet', 'Run one to compare models or prompts on your own labelled incidents.', '', 'play')}`;
+    } else if (tab === 'budget') {
+      const c = b.config;
+      const pct = b.pct === null ? 0 : Math.min(100, b.pct);
+      const stTone = { off: '', ok: 'ok', soft: 'medium', hard: 'high' }[b.state];
+      const stText = { off: 'no limit set', ok: 'within budget', soft: `past ${c.soft_pct}%: using the fallback`, hard: 'limit reached' }[b.state];
+      const provs = q.providers || [];
+      body = `<section class="card card-pad"><div class="section-head"><h2>Today's AI tokens</h2><span class="badge ${stTone}">${esc(stText)}</span></div>
+        <p style="margin:10px 0 6px"><b>${fmtNum(b.used)}</b>${b.limit ? ` of ${fmtNum(b.limit)} tokens (${b.pct}%)` : ' tokens used today'}${b.fallback ? ` · fallback: <b>${esc(b.fallback.name)}</b> <span class="mono small">${esc(b.fallback.model)}</span> (not counted)` : ''}</p>
+        ${b.limit ? `<div style="height:10px;border-radius:6px;background:var(--line);overflow:hidden"><div style="height:100%;width:${pct}%;background:${b.state === 'hard' ? 'var(--bad)' : b.state === 'soft' ? 'var(--warn, orange)' : 'var(--accent)'}"></div></div>` : ''}
+        <p class="muted small" style="margin:8px 0 0">Resets at 00:00 UTC. Details per purpose and model are on <a class="link" href="#/ai-usage">AI usage</a>.</p></section>
+        ${admin ? `<section class="card card-pad" style="margin-top:18px"><h2>Budget and fallback</h2>
+          <form data-form="budget-config" style="margin-top:10px;max-width:760px"><div class="form-grid">
+            <label class="fl"><span>Daily token limit (0 = none)</span><input type="number" name="daily_token_limit" min="0" value="${c.daily_token_limit}"></label>
+            <label class="fl"><span>Switch to fallback at (%)</span><input type="number" name="soft_pct" min="1" max="100" value="${c.soft_pct}"></label>
+            <label class="fl span2"><span>Fallback provider (a cheaper or local model)</span><select name="fallback_provider_id"><option value="0">None</option>${provs.map((p) => `<option value="${p.id}" ${p.id === c.fallback_provider_id ? 'selected' : ''}>${esc(p.name)} · ${esc(p.model)}</option>`).join('')}</select></label></div>
+            <label class="row" style="gap:10px;margin:12px 0 8px"><span class="switch"><input type="checkbox" name="block_background" ${c.block_background ? 'checked' : ''}><span></span></span><span><b>At the limit with no fallback, stop background AI</b><div class="muted small">Auto-triage, AI watch, hunts and benchmarks pause until midnight UTC.</div></span></label>
+            <label class="row" style="gap:10px;margin-bottom:12px"><span class="switch"><input type="checkbox" name="block_interactive" ${c.block_interactive ? 'checked' : ''}><span></span></span><span><b>Also stop interactive AI</b><div class="muted small">Chat, harness runs and the council. Off by default so analysts are never cut off mid-incident.</div></span></label>
+            <button class="btn primary">${icon('check', 15)} Save budget</button><div class="form-error"></div></form></section>` : ''}`;
+    } else {
+      const c = q.config;
+      const dis = admin ? '' : 'disabled';
+      const rel = admin ? await api('/reliability/config').catch(() => ({ auto_resume: true })) : { auto_resume: true };
+      const chk = (k, label, help, on) => `<label class="row" style="gap:10px;align-items:flex-start;margin-bottom:12px"><span class="switch"><input type="checkbox" name="${k}" ${on ? 'checked' : ''} ${dis}><span></span></span><span><b>${label}</b><div class="muted small">${help}</div></span></label>`;
+      body = `<section class="card card-pad"><h2>How triage is informed</h2>${admin ? '' : '<p class="muted small">Only administrators can change these.</p>'}
+        <form data-form="aiq-config" style="margin-top:12px;max-width:760px">
+          ${chk('use_skills', 'Add the best-matching trusted skill', 'The playbook skill that fits the incident is added to the triage instructions. Quarantined skills are never used.', c.use_skills)}
+          ${chk('use_cases', 'Add similar past cases', 'The closest incidents your analysts labelled, with how they ended, are given to the model as evidence.', c.use_cases)}
+          <label class="fl" style="max-width:220px"><span>Past cases per incident</span><input type="number" name="cases_k" min="0" max="8" value="${c.cases_k}" ${dis}></label>
+          <h3 style="margin-top:16px">Drift alerts</h3>
+          ${chk('drift_alert', 'Notify admins when accuracy drops', 'Checked daily: last 7 days against the 30 before.', c.drift_alert)}
+          <div class="form-grid"><label class="fl"><span>Alert on a drop of (points)</span><input type="number" name="drift_drop_pts" min="1" max="100" value="${c.drift_drop_pts}" ${dis}></label>
+            <label class="fl"><span>Minimum labelled per window</span><input type="number" name="drift_min_samples" min="1" max="1000" value="${c.drift_min_samples}" ${dis}></label></div>
+          <h3 style="margin-top:16px">Reliability</h3>
+          ${chk('auto_resume', 'Resume interrupted runs after a restart', 'Harness runs cut off by a deploy or restart continue from their last checkpoint (at most twice); a watching browser follows automatically.', rel.auto_resume)}
+          ${admin ? `<button class="btn primary">${icon('check', 15)} Save</button>` : ''}<div class="form-error"></div></form></section>`;
+    }
+    return page('AI quality', 'Measure the AI against your analysts’ decisions: accuracy by model, prompt and skill, drift alerts, benchmarks on your own data, and a daily token budget.', '', tabs + body);
+  };
+
+  // ───────────── Threat hunts ─────────────
+  views.hunts = async () => {
+    const h = await api('/hunts');
+    state.hunts = h;
+    const admin = isAdmin();
+    const c = h.config;
+    const recent = h.hunts.filter((x) => Date.now() - Date.parse(x.ts) < 30 * 86400e3);
+    const found = recent.filter((x) => x.status === 'found').length;
+    const kpis = `<div class="stats app-stats" style="--n:4">
+      <div class="card stat kpi still"><div class="kpi-top"><span>Hunts (30 days)</span><div class="ico">${icon('radar', 16)}</div></div><b>${recent.length}</b><small>${recent.filter((x) => x.kind === 'ai').length} AI · ${recent.filter((x) => x.kind === 'retro').length} retro</small></div>
+      <div class="card stat kpi still t-${found ? 'high' : 'ok'}"><div class="kpi-top"><span>Found something</span><div class="ico">${icon('alert', 16)}</div></div><b>${found}</b><small>raised as events when severe enough</small></div>
+      <div class="card stat kpi still t-${c.enabled ? 'ok' : 'medium'}"><div class="kpi-top"><span>Scheduled AI hunts</span><div class="ico">${icon('clock', 16)}</div></div><b>${c.enabled ? 'On' : 'Off'}</b><small>${c.enabled ? `${c.per_run} every ${c.interval_hours}h${h.last_run ? ` · last ${ago(h.last_run)}` : ''}` : 'turn on under Settings below'}</small></div>
+      <div class="card stat kpi still"><div class="kpi-top"><span>Retro-hunt</span><div class="ico">${icon('retry', 16)}</div></div><b>${c.retro_enabled ? 'On' : 'Off'}</b><small>${h.retro_last ? `last ${ago(h.retro_last)}` : 'not run yet'} · ${c.retro_days}-day lookback</small></div></div>`;
+    const cands = h.next_candidates.map((x) => `<div class="row" style="padding:8px 0;border-top:1px solid var(--line);gap:10px;align-items:flex-start">
+      <span class="badge">${esc(x.key.split(':')[0])}</span><div style="flex:1;min-width:0"><b class="wrap">${esc(x.basis)}</b><div class="muted small wrap">${esc(x.hypothesis)}</div></div>
+      ${admin ? `<button class="btn sm" data-action="hunt-this" data-hypothesis="${esc(x.hypothesis)}">${icon('play', 13)} Hunt</button>` : ''}</div>`).join('');
+    const ST = { found: 'high', clear: 'ok', failed: 'medium', running: 'info' };
+    const rows = h.hunts.map((x) => `<tr><td class="nowrap">${agoCell(x.ts)}</td><td><span class="badge">${esc(x.kind)}</span></td>
+      <td class="wrap"><b>${esc(x.hypothesis.slice(0, 160))}</b>${x.basis ? `<div class="muted small">${esc(x.basis.slice(0, 140))}</div>` : ''}</td>
+      <td><span class="badge ${ST[x.status] || ''}">${esc(x.status)}</span>${x.found ? `<div class="small">sev ${x.severity}${x.confidence ? ` · ${esc(x.confidence)}` : ''}</div>` : ''}</td>
+      <td class="wrap small">${esc((x.summary || '').slice(0, 220))}</td>
+      <td class="nowrap">${x.run_id ? `<a class="link small" href="#/harness/${encodeURIComponent(x.run_id)}">run</a>` : ''}${x.tokens ? ` <span class="muted small">${fmtNum(x.tokens)} tok</span>` : ''}</td></tr>`).join('');
+    const run = admin ? `<section class="card card-pad"><h2>Hunt now</h2><p class="muted small" style="margin:4px 0 10px">A read-only investigator agent tests the hypothesis against your telemetry and must end with a structured verdict. Only concrete evidence raises an event.</p>
+      <form data-form="hunt-run"><textarea name="hypothesis" rows="3" maxlength="1000" placeholder="Optional: your own hypothesis, e.g. “A service account is being used interactively from a workstation”. Leave blank to hunt the next suggested hypotheses."></textarea>
+        <div class="row" style="margin-top:8px;gap:8px"><label class="fl" style="max-width:160px"><span>Suggestions to hunt</span><input type="number" name="n" min="1" max="6" value="${c.per_run}"></label>
+          <button class="btn primary">${icon('play', 15)} Start hunt</button><button type="button" class="btn" data-action="hunt-retro">${icon('retry', 15)} Run retro-hunt now</button></div>
+        <div id="hunt-progress" class="muted small" style="margin-top:8px"></div><div class="form-error"></div></form></section>` : '';
+    const cfgForm = admin ? `<section class="card card-pad" style="margin-top:18px"><h2>Settings</h2><form data-form="hunt-config" style="margin-top:10px;max-width:760px">
+      <label class="row" style="gap:10px;margin-bottom:12px"><span class="switch"><input type="checkbox" name="enabled" ${c.enabled ? 'checked' : ''}><span></span></span><span><b>Scheduled AI hunts</b><div class="muted small">Uses AI tokens: each hunt is a full agent run. Counted against the daily budget.</div></span></label>
+      <div class="form-grid"><label class="fl"><span>Every (hours)</span><input type="number" name="interval_hours" min="1" max="336" value="${c.interval_hours}"></label>
+        <label class="fl"><span>Hunts per run</span><input type="number" name="per_run" min="1" max="6" value="${c.per_run}"></label>
+        <label class="fl"><span>Telemetry lookback (days)</span><input type="number" name="lookback_days" min="1" max="30" value="${c.lookback_days}"></label>
+        <label class="fl"><span>Raise an event from severity</span><input type="number" name="min_severity_to_raise" min="1" max="10" value="${c.min_severity_to_raise}"></label>
+        <label class="fl"><span>Agent</span><input name="agent" value="${esc(c.agent)}"></label></div>
+      <label class="row" style="gap:10px;margin:12px 0"><span class="switch"><input type="checkbox" name="retro_enabled" ${c.retro_enabled ? 'checked' : ''}><span></span></span><span><b>Retro-hunt every 6 hours</b><div class="muted small">No AI: checks recent history against today's threat-intel so indicators listed after the activity are not missed.</div></span></label>
+      <label class="fl" style="max-width:220px"><span>Retro-hunt lookback (days)</span><input type="number" name="retro_days" min="1" max="90" value="${c.retro_days}"></label>
+      <button class="btn primary" style="margin-top:12px">${icon('check', 15)} Save</button><div class="form-error"></div></form></section>` : '';
+    return page('Threat hunts', 'Proactive hunting: hypotheses from MITRE blind spots, fresh threat-intel matches and UEBA anomalies, plus a retro-hunt of past activity against today’s indicators.', '',
+      `${kpis}<div class="split"><div class="stack">${run}<div class="card card-pad"><h2>Suggested next</h2>${cands || '<p class="muted small">No open hypotheses right now.</p>'}</div></div>
+        <div class="stack"><div class="card"><div class="card-pad" style="padding-bottom:8px"><h2>History</h2></div>${rows ? `<div class="table-scroll"><table><tr><th>When</th><th>Kind</th><th>Hypothesis</th><th>Result</th><th>Summary</th><th></th></tr>${rows}</table></div>` : '<p class="muted card-pad">No hunts yet.</p>'}</div></div></div>${cfgForm}`);
+  };
 
   views.dashboard = async () => {
     const d = await api('/dashboard');
@@ -5280,9 +5493,11 @@ Authorization: Bearer &lt;token&gt;
       try {
         const ttlEl = row && row.querySelector('.act-ttl');
         const body = { action: el.dataset.act, server };
+        const tgt = row && row.querySelector('.act-target');
+        if (tgt) body.target = tgt.value.trim();
         if (ttlEl && ttlEl.value !== '') { body.ttl_hours = Number(ttlEl.value); if (body.ttl_hours === 0) body.on_expiry = 'keep'; }
         const r = await api(`/incidents/${el.dataset.id}/respond`, { method: 'POST', body });
-        toast(r.executable === false ? 'Recommendation recorded on the incident' : `Proposed on ${r.server} — approve it on Servers or Approvals${r.containment_id ? ` · containment #${r.containment_id} will track the time limit` : ''}`);
+        toast(r.approval_id ? r.note : r.executable === false ? 'Recommendation recorded on the incident' : `Proposed on ${r.server} — approve it on Servers or Approvals${r.containment_id ? ` · containment #${r.containment_id} will track the time limit` : ''}`);
         route({ soft: true });
       } catch (err) { toast(err.message); el.disabled = false; }
     },
@@ -5431,12 +5646,18 @@ Authorization: Bearer &lt;token&gt;
       if (approve && el.dataset.exec) {
         const rd = await api('/response').catch(() => ({ servers: [], config: { default_ttl_hours: 24, on_expiry: 'rollback', default_server: '' } }));
         const oc = state.oncall && state.oncall.servers;
-        const opts = await execDialog({ label: el.dataset.label, servers: oc || rd.servers || [], cfg: rd.config });
-        if (!opts) return;
-        const r = await api(`/approvals/${el.dataset.id}/decision`, { method: 'POST', body: { decision: 'approved', note: opts.note, execute: opts.execute, server: opts.server,
-          ttl_hours: opts.ttl_hours, on_expiry: opts.on_expiry } });
-        toast(r.note, r.executed === false && opts.execute); route({ soft: true });
-        return;
+        const act = el.dataset.act || '';
+        const conns = (rd.responders || []).filter((x) => x.enabled && (x.actions || []).includes(act));
+        const ssh = ['block_ip', 'unblock_ip'].includes(act) || !act;
+        // Account and host actions run only through a connector; without one, approving just records the decision.
+        if (ssh || conns.length) {
+          const opts = await execDialog({ label: el.dataset.label, servers: ssh ? (oc || rd.servers || []) : [], cfg: rd.config, responders: conns });
+          if (!opts) return;
+          const r = await api(`/approvals/${el.dataset.id}/decision`, { method: 'POST', body: { decision: 'approved', note: opts.note, execute: opts.execute, server: opts.server,
+            ttl_hours: opts.ttl_hours, on_expiry: opts.on_expiry, responder_id: opts.responder_id } });
+          toast(r.note, r.executed === false && opts.execute); route({ soft: true });
+          return;
+        }
       }
       const answer = await confirmDialog({ title: approve ? 'Approve this request?' : 'Deny this request?', text: el.dataset.label,
         ok: approve ? 'Approve' : 'Deny', danger: !approve, note: true });
@@ -6362,12 +6583,14 @@ Authorization: Bearer &lt;token&gt;
     },
     async 'incident-status'(el) {
       let reason = '';
+      let disposition = '';
       if (['resolved', 'false_positive'].includes(el.value)) {
-        const a = await confirmDialog({ title: `Mark ${el.value === 'false_positive' ? 'as false positive' : 'resolved'}?`, text: 'Add a short reason for the record (optional).', ok: 'Save', note: true });
+        const a = await confirmDialog({ title: `Mark ${el.value === 'false_positive' ? 'as false positive' : 'resolved'}?`, text: 'Add a short reason for the record (optional).', ok: 'Save', note: true,
+          select: dispositionSelect(el.value === 'false_positive' ? 'false_positive' : '') });
         if (!a) { route({ soft: true }); return; }
-        reason = a.note;
+        reason = a.note; disposition = a.pick;
       }
-      await api(`/incidents/${el.dataset.id}`, { method: 'PATCH', body: { status: el.value, reason } }); toast('Status updated'); route({ soft: true });
+      await api(`/incidents/${el.dataset.id}`, { method: 'PATCH', body: { status: el.value, reason, disposition } }); toast('Status updated'); route({ soft: true });
     },
     async 'incident-assign'(el) {
       await api(`/incidents/${el.dataset.id}/assign`, { method: 'POST', body: { assignee: el.value } });
@@ -6579,11 +6802,12 @@ Authorization: Bearer &lt;token&gt;
     },
     async 'oc-status'(el) {
       let reason = '';
+      let disposition = '';
       if (el.dataset.status === 'resolved') {
-        const a = await confirmDialog({ title: 'Resolve this incident?', text: 'Add a short reason (optional).', ok: 'Resolve', note: true });
-        if (!a) return; reason = a.note;
+        const a = await confirmDialog({ title: 'Resolve this incident?', text: 'Add a short reason (optional).', ok: 'Resolve', note: true, select: dispositionSelect('') });
+        if (!a) return; reason = a.note; disposition = a.pick;
       }
-      await api(`/incidents/${el.dataset.id}`, { method: 'PATCH', body: { status: el.dataset.status, reason } });
+      await api(`/incidents/${el.dataset.id}`, { method: 'PATCH', body: { status: el.dataset.status, reason, disposition } });
       toast(el.dataset.status === 'resolved' ? 'Resolved' : 'Acknowledged'); route({ soft: true });
     },
     'nl-edit'() {
@@ -6680,9 +6904,118 @@ Authorization: Bearer &lt;token&gt;
     const cov = (b.coverage || []).map((c) => `<span class="ioc-chip ${c.how === 'text' || c.how === 'missing' ? 'warn' : ''}">${esc(c.field)} → ${esc(c.resolved || 'free text')} <small>(${esc(c.how)})</small></span>`).join(' ');
     const sample = (b.sample || []).slice(0, 8).map((s) => `<tr><td class="nowrap muted small">${ago(s.ts)}</td><td class="wrap">${esc(s.title)}</td><td class="mono">${esc(s.source_ip || '')}</td><td><span class="badge">${esc(s.source || '')}</span></td></tr>`).join('');
     const tone = !b.matches ? 'info' : b.per_day > 50 ? 'warn' : 'info';
-    return `<div class="callout ${tone}"><b>${b.matches.toLocaleString()}</b> of ${b.tested.toLocaleString()} stored events match (~<b>${b.per_day ?? '—'}</b>/day, ${b.ms} ms).${b.per_day > 50 ? ' This rule would be noisy — consider a filter.' : !b.matches ? ' No historical matches: fine for rare attacks, but check the field mapping below.' : ''}
+    const agg = b.aggregation ? `<div class="callout info" style="margin-bottom:8px">Aggregation <code>${esc(b.aggregation.condition)}</code> over <b>${esc(((t) => (t % 3600 === 0 ? `${t / 3600}h` : t % 60 === 0 ? `${t / 60}m` : `${t}s`))(Number(b.aggregation.timeframe)))}</b>: ${Number(b.aggregation.events_matched || 0).toLocaleString()} event(s) matched the search; the alerts below are the groups that crossed the threshold.</div>` : '';
+    return `${agg}<div class="callout ${tone}"><b>${b.matches.toLocaleString()}</b> of ${b.tested.toLocaleString()} stored events match (~<b>${b.per_day ?? '—'}</b>/day, ${b.ms} ms).${b.per_day > 50 ? ' This rule would be noisy — consider a filter.' : !b.matches ? ' No historical matches: fine for rare attacks, but check the field mapping below.' : ''}
       <div style="margin-top:6px">${cov}</div></div>${sample ? `<div class="card" style="margin-top:8px"><div class="table-scroll"><table><tr><th>When</th><th>Event</th><th>Source IP</th><th>Source</th></tr>${sample}</table></div></div>` : ''}`;
   }
+
+  // ───────────── Connectors, AI quality, hunts: handlers ─────────────
+  Object.assign(actions, {
+    async 'responder-test'(el) {
+      el.disabled = true; const was = el.innerHTML; el.innerHTML = '<span class="spinner"></span>';
+      try { const r = await api(`/responders/${el.dataset.id}/test`, { method: 'POST' }); toast(r.ok ? `Connected: ${r.detail}` : `Failed: ${r.detail}`, !r.ok); route({ soft: true }); }
+      finally { el.disabled = false; el.innerHTML = was; }
+    },
+    async 'responder-delete'(el) {
+      const ok = await confirmDialog({ title: `Delete ${el.dataset.name}?`, text: 'Live containments made through it can then only be undone by hand.', ok: 'Delete', danger: true });
+      if (!ok) return;
+      await api(`/responders/${el.dataset.id}`, { method: 'DELETE' }); toast('Connector deleted'); route({ soft: true });
+    },
+    'responder-edit'(el) {
+      const r = (state.responseData.responders || []).find((x) => String(x.id) === el.dataset.id);
+      const f = $('[data-form=responder-save]');
+      if (!r || !f) return;
+      f.rid.value = r.id; f.kind.value = r.kind; f.kind.disabled = true; f.rname.value = r.name;
+      $('#responder-fields').innerHTML = responderFields(r.kind, r);
+      $('#responder-form-title').textContent = `Edit ${r.name}`;
+      f.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    },
+    'responder-new'() {
+      const f = $('[data-form=responder-save]');
+      if (!f) return;
+      f.reset(); f.rid.value = ''; f.kind.disabled = false;
+      $('#responder-fields').innerHTML = responderFields(f.kind.value);
+      $('#responder-form-title').textContent = 'Add a connector';
+    },
+    async 'bench-view'(el) {
+      const r = await api(`/ai/quality/benchmarks/${el.dataset.id}`);
+      const box = $('#bench-detail');
+      if (!box) return;
+      box.innerHTML = `<div class="card" style="margin-top:14px"><div class="card-pad" style="padding-bottom:8px"><h2>Benchmark #${esc(el.dataset.id)}</h2></div><div class="table-scroll"><table>
+        <tr><th>Incident</th><th>AI said</th><th>Analyst said</th><th>Right?</th><th>ms</th></tr>${r.results.map((x) => `<tr class="clickable" data-href="#/incidents/${x.incident_id}">
+        <td class="wrap"><b>INC-${String(x.incident_id).padStart(4, '0')}</b> ${esc(x.title || '')}</td><td>${x.verdict ? verdictBadge(x.verdict, x.confidence) : `<span class="danger-text small">${esc(x.error.slice(0, 80))}</span>`}</td>
+        <td>${esc(DISPOSITION_LABEL[x.disposition] || x.disposition)}</td><td>${x.correct ? '<span class="badge ok">yes</span>' : '<span class="badge high">no</span>'}</td><td>${x.ms}</td></tr>`).join('')}</table></div></div>`;
+      decorateRows();
+      box.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    },
+    async 'hunt-retro'(el) {
+      el.disabled = true;
+      try { const r = await api('/hunts/retro', { method: 'POST' }); toast(r.found.length ? `Retro-hunt raised ${r.found.length} missed indicator(s)` : 'Retro-hunt: nothing missed'); route({ soft: true }); }
+      finally { el.disabled = false; }
+    },
+    'hunt-this'(el) {
+      const f = $('[data-form=hunt-run]');
+      if (!f) return;
+      f.hypothesis.value = el.dataset.hypothesis; f.n.value = 1;
+      f.scrollIntoView({ behavior: 'smooth', block: 'center' }); f.hypothesis.focus();
+    },
+  });
+
+  Object.assign(forms, {
+    async 'responder-save'(f) {
+      const kind = f.kind.value;
+      const config = {};
+      f.querySelectorAll('[name^=cfg_]').forEach((i) => { config[i.name.slice(4)] = i.value.trim(); });
+      const r = await api('/responders', { method: 'POST', body: { id: Number(f.rid.value) || 0, kind, name: f.rname.value.trim(), config } });
+      toast(`Saved ${r.name}. Use Test to check the credentials.`); route({ soft: true });
+    },
+    async 'bench-run'(f) {
+      const out = $('#bench-progress');
+      const body = { provider_id: Number(f.provider_id.value) || null, model: f.model.value.trim(), n: Number(f.n.value) || 20 };
+      let right = 0;
+      await jobStream('/ai/quality/benchmark/stream', body, (ev) => {
+        if (ev.type === 'bench') out.textContent = `Benchmark #${ev.run_id}: replaying ${ev.n} labelled incident(s)…`;
+        else if (ev.type === 'bench_progress') { right += ev.correct ? 1 : 0; out.textContent = `${ev.done}/${ev.n} done · ${right} right so far${ev.error ? ` · last error: ${ev.error.slice(0, 80)}` : ''}`; }
+        else if (ev.type === 'final') { const r = ev.result; toast(`Benchmark #${r.id}: accuracy ${r.accuracy ?? '—'}%, recall ${r.recall ?? '—'}%`); }
+        else if (ev.type === 'error') throw new Error(ev.error);
+      });
+      route({ soft: true });
+    },
+    async 'budget-config'(f) {
+      const body = { daily_token_limit: Number(f.daily_token_limit.value) || 0, soft_pct: Number(f.soft_pct.value) || 80, fallback_provider_id: Number(f.fallback_provider_id.value) || 0,
+        block_background: f.block_background.checked, block_interactive: f.block_interactive.checked };
+      const r = await api('/ai/budget', { method: 'PUT', body }); toast(`Budget saved · ${r.limit ? `${fmtNum(r.used)} of ${fmtNum(r.limit)} used today` : 'no limit'}`); route({ soft: true });
+    },
+    async 'aiq-config'(f) {
+      const body = { cases_k: Number(f.cases_k.value), drift_drop_pts: Number(f.drift_drop_pts.value), drift_min_samples: Number(f.drift_min_samples.value) };
+      ['use_skills', 'use_cases', 'drift_alert'].forEach((k) => { body[k] = f[k].checked; });
+      await Promise.all([api('/ai/quality/config', { method: 'PUT', body }), api('/reliability/config', { method: 'PUT', body: { auto_resume: f.auto_resume.checked } })]);
+      toast('AI quality settings saved'); route({ soft: true });
+    },
+    async 'hunt-run'(f) {
+      const out = $('#hunt-progress');
+      const custom = f.hypothesis.value.trim();
+      out.innerHTML = `<span class="spinner"></span> Hunting${custom ? '' : ` ${Number(f.n.value) || 1} suggested hypothesis(es)`}… an agent run can take a few minutes. You can leave this page; results appear in History.`;
+      await jobStream('/hunts/run/stream', { hypothesis: custom, n: Number(f.n.value) || 1 }, (ev) => {
+        if (ev.type === 'final') {
+          const res = ev.result || [];
+          const hits = res.filter((x) => x.status === 'found').length;
+          toast(hits ? `${hits} hunt(s) found evidence` : `${res.length} hunt(s) finished: nothing found`, false);
+        } else if (ev.type === 'error') throw new Error(ev.error);
+      });
+      route({ soft: true });
+    },
+    async 'hunt-config'(f) {
+      const body = { agent: f.agent.value.trim() || 'investigator' };
+      ['interval_hours', 'per_run', 'lookback_days', 'min_severity_to_raise', 'retro_days'].forEach((k) => { body[k] = Number(f[k].value); });
+      ['enabled', 'retro_enabled'].forEach((k) => { body[k] = f[k].checked; });
+      await api('/hunts/config', { method: 'PUT', body }); toast('Hunt settings saved'); route({ soft: true });
+    },
+  });
+
+  Object.assign(changes, {
+    'responder-kind'(el) { $('#responder-fields').innerHTML = responderFields(el.value); },
+  });
 
   document.addEventListener('submit', (e) => {
     const form = e.target.closest('[data-form]');

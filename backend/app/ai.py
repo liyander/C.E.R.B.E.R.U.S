@@ -176,11 +176,12 @@ rule with no sign of success. Internet-wide scanning that found nothing is usual
 malicious. A login that succeeded after many failures, or an exploit that got through, is malicious."""
 
 
-def triage_incident(provider: dict, data: str) -> dict:
-    """One model call that classifies an incident. Returns {verdict, confidence, technique, reason}."""
+def triage_incident(provider: dict, data: str, guidance: str = "") -> dict:
+    """One model call that classifies an incident. Returns {verdict, confidence, technique, reason}.
+    ``guidance`` (a trusted skill playbook) is appended to the system prompt; ``data`` may end with similar past cases."""
     message = chat_completion(provider, [
-        {"role": "system", "content": TRIAGE_PROMPT},
-        {"role": "user", "content": f"INCIDENT DATA:\n{data[:12000]}"},
+        {"role": "system", "content": TRIAGE_PROMPT + guidance[:2000]},
+        {"role": "user", "content": f"INCIDENT DATA:\n{data[:14000]}"},
     ], max_tokens=600)
     text = _clean(message.get("content"))
     match = re.search(r"\{.*\}", text, re.DOTALL)
@@ -274,7 +275,94 @@ def list_models(provider: dict) -> list[str]:
 
 _usage = contextvars.ContextVar("cerberus_ai_usage", default=None)
 PURPOSES = {"chat": "Analyst chat", "brief": "Page summaries", "watch": "AI watch", "digest": "Daily digest", "report": "Scheduled reports", "forecast": "Attack forecast", "triage": "Incident triage", "closure": "Closure reports",
-            "test": "Provider tests", "other": "Other"}
+            "test": "Provider tests", "hunt": "AI threat hunts", "eval": "AI benchmarks", "other": "Other"}
+
+# ── Daily token budget ──
+# The limit counts tokens spent on every provider except the fallback (typically a cheaper or local model).
+# Past the soft threshold calls move to the fallback; past the limit they stay on the fallback, or, with no
+# fallback configured, background work stops (and interactive work too if block_interactive is set).
+BUDGET_DEFAULTS = {"daily_token_limit": 0, "soft_pct": 80, "fallback_provider_id": 0, "block_background": True, "block_interactive": False}
+INTERACTIVE = {"chat", "harness", "council", "test", "brief", "nl-query", "console", "swarm", "loop", "pipeline", "resume", "handover"}
+_SPEND = {"t": 0.0, "day": "", "used": 0, "fallback": ""}
+BUDGET_CACHE_S = 20
+
+
+def budget_config(conn) -> dict:
+    from .db import get_setting
+    try:
+        saved = json.loads(get_setting(conn, "ai_budget", "{}") or "{}")
+    except ValueError:
+        saved = {}
+    return {**BUDGET_DEFAULTS, **{k: v for k, v in saved.items() if k in BUDGET_DEFAULTS}}
+
+
+def save_budget_config(conn, data: dict, actor: str) -> dict:
+    from .db import audit, set_setting
+    cfg = budget_config(conn)
+    for k, d in BUDGET_DEFAULTS.items():
+        if k in data:
+            try:
+                cfg[k] = bool(data[k]) if isinstance(d, bool) else max(0, int(data[k] or 0))
+            except (TypeError, ValueError):
+                pass
+    cfg["soft_pct"] = min(100, max(1, cfg["soft_pct"]))
+    set_setting(conn, "ai_budget", json.dumps(cfg))
+    audit(conn, actor, "ai.budget", cfg)
+    _SPEND["t"] = 0.0
+    return cfg
+
+
+def _fallback_provider(conn, cfg: dict) -> dict | None:
+    if not cfg["fallback_provider_id"]:
+        return None
+    row = conn.execute("SELECT * FROM ai_providers WHERE id = ?", (cfg["fallback_provider_id"],)).fetchone()
+    if not row:
+        return None
+    from .db import DATA_DIR
+    from .secrets_store import decrypt
+    return {**dict(row), "api_key": decrypt(row["api_key"], DATA_DIR)}
+
+
+def budget_status(conn) -> dict:
+    cfg = budget_config(conn)
+    fb = _fallback_provider(conn, cfg)
+    day = time.strftime("%Y-%m-%d", time.gmtime())
+    if time.monotonic() - _SPEND["t"] > BUDGET_CACHE_S or _SPEND["day"] != day or _SPEND["fallback"] != (fb or {}).get("name", ""):
+        q = "SELECT COALESCE(SUM(total_tokens), 0) FROM ai_usage WHERE ts >= ?"
+        args: list = [f"{day}T00:00:00Z"]
+        if fb:
+            q += " AND provider != ?"
+            args.append(fb["name"])
+        _SPEND.update(t=time.monotonic(), day=day, used=int(conn.execute(q, args).fetchone()[0]), fallback=(fb or {}).get("name", ""))
+    limit = int(cfg["daily_token_limit"])
+    used = _SPEND["used"]
+    state = "off" if not limit else "hard" if used >= limit else "soft" if used >= limit * cfg["soft_pct"] / 100 else "ok"
+    return {"config": cfg, "limit": limit, "used": used, "pct": round(100 * used / limit, 1) if limit else None, "state": state,
+            "fallback": {"id": fb["id"], "name": fb["name"], "model": fb["model"]} if fb else None}
+
+
+def _route(provider: dict) -> dict:
+    """Apply the daily budget to one call: keep the provider, switch to the fallback, or refuse."""
+    if provider.get("_routed"):
+        return provider
+    try:
+        from .db import db as _db
+        with _db() as conn:
+            st = budget_status(conn)
+            fb = _fallback_provider(conn, st["config"]) if st["state"] in ("soft", "hard") else None
+    except Exception:  # noqa: BLE001 - a budget lookup failure must never take the AI down
+        return provider
+    if st["state"] in ("off", "ok"):
+        return provider
+    if fb and fb.get("name") != provider.get("name"):
+        return {**fb, "_routed": True}
+    if st["state"] == "hard" and not fb:
+        purpose = ((_usage.get() or {}).get("purpose") or "other").split(":")[0]
+        interactive = purpose in INTERACTIVE
+        if (interactive and st["config"]["block_interactive"]) or (not interactive and st["config"]["block_background"]):
+            raise AIError(f"The daily AI token budget ({st['limit']:,} tokens) is used up. It resets at 00:00 UTC; an admin can raise it "
+                          "or set a fallback model under AI usage.", 429)
+    return provider
 
 
 @contextmanager
@@ -310,6 +398,7 @@ def _record(provider: dict, started: float, data: dict | None = None, messages: 
 
 def chat_completion(provider: dict, messages: list[dict], tool_specs: list[dict] | None = None,
                     max_tokens: int = 3000) -> dict:
+    provider = _route(provider)
     started = time.monotonic()
     try:
         data, message = _chat_completion(provider, messages, tool_specs, max_tokens)

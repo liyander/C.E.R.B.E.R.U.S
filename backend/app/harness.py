@@ -360,7 +360,7 @@ BUILTIN_AGENTS = [
             "You are an L1 SOC Triage Specialist. Rapidly determine severity, true/false positive likelihood, and blast radius. "
             "Be concise, cite exact INC/EVT IDs, and never execute mutating actions."
         ),
-        "allowed_tools": ["list_incidents", "get_incident", "search_events", "list_assets", "wazuh_summary", "attack_forecast"],
+        "allowed_tools": ["list_incidents", "get_incident", "search_events", "list_assets", "similar_incidents", "wazuh_summary", "attack_forecast"],
         "max_steps": 6,
         "max_tokens": 12000,
         "timeout_seconds": 90,
@@ -376,7 +376,7 @@ BUILTIN_AGENTS = [
             "logs (Loki), and metrics (Prometheus). Build a chronological evidence timeline with zero unverified claims."
         ),
         "allowed_tools": [
-            "search_events", "list_incidents", "get_incident", "list_assets",
+            "search_events", "list_incidents", "get_incident", "list_assets", "similar_incidents",
             "get_server_health", "get_metric_history", "query_prometheus", "query_loki",
             "wazuh_summary", "wazuh_agents", "wazuh_configuration_assessment", "search_wazuh_alerts",
             "snort_alerts", "get_logins", "openappsec_events",
@@ -1420,7 +1420,7 @@ def execute_run_stream(conn, *, prompt: str, actor: str, agent_slug: str = "orch
             t0 = time.monotonic()
             msg, used_model, failover_note = _chat_with_fallback(
                 conn, providers, messages, tool_specs if budget_left else None,
-                purpose=f"harness:{agent['slug']}", actor=actor, run_id=run_id)
+                purpose="hunt" if trigger_source == "hunt" else f"harness:{agent['slug']}", actor=actor, run_id=run_id)
             llm_ms = int((time.monotonic() - t0) * 1000)
             if failover_note:
                 yield emit_step("guardrail", "provider_fallback", "ok", {}, {"note": failover_note})

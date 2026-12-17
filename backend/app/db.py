@@ -270,7 +270,7 @@ def init_db() -> None:
         from . import aegis
         conn.executescript(aegis.SCHEMA)
         from . import respond, sigma, threatintel, tickets, ueba
-        conn.executescript(respond.SCHEMA)
+        respond.migrate(conn)
         tickets.migrate(conn)
         sigma.migrate(conn)
         conn.executescript(ueba.SCHEMA)
@@ -278,7 +278,13 @@ def init_db() -> None:
         from . import integrity
         conn.executescript(integrity.SCHEMA)
         integrity.migrate_audit(conn)
+        from . import aiquality, hunts, jobs, reliability, responders
+        conn.executescript(jobs.SCHEMA)
+        conn.executescript(responders.SCHEMA)
+        conn.executescript(hunts.SCHEMA)
         _migrate(conn)
+        reliability.migrate(conn)
+        aiquality.migrate(conn)
         harness.seed_defaults(conn)
         council.seed_defaults(conn)
         aegis.seed(conn)

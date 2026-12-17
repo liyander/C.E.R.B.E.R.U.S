@@ -9,6 +9,10 @@ Field mapping: Sigma field names are resolved to CERBERUS event fields through a
 (``src_ip``/``IpAddress`` → ``source_ip``, ``TargetUserName`` → ``username``, ...). Fields the
 local data does not have fall back to the event's text (title + message), so most log-keyword
 rules work out of the box; the coverage report shows which fields were resolved how.
+
+Aggregations: ``selection | count() > 5``, ``selection | count(username) by source_ip > 10`` and
+``sum/avg/min/max(field) by ... <op> N`` are evaluated over a sliding ``timeframe`` window (default
+1h). A group fires at most once per window, so a sustained brute force is one alert, not hundreds.
 """
 from __future__ import annotations
 
@@ -18,6 +22,8 @@ import ipaddress
 import json
 import re
 import time
+from collections import deque
+from datetime import datetime, timezone
 
 from .db import audit, db, now
 
@@ -315,8 +321,9 @@ def compile_rule(rule: dict, field_map: dict | None = None):
         cond = " or ".join(f"({c})" for c in cond)
     if not cond:
         raise SigmaError("detection.condition is required")
+    agg = None
     if "|" in str(cond):
-        raise SigmaError("Aggregation conditions (count() by ...) are not supported; use a correlation incident instead")
+        cond, agg = _parse_aggregation(str(cond), det.get("timeframe"))
     searches, fields = {}, set()
     for name, body in det.items():
         if name in ("condition", "timeframe"):
@@ -325,8 +332,112 @@ def compile_rule(rule: dict, field_map: dict | None = None):
         searches[name] = fn
         fields.update(fl)
     pred = _parse_condition(str(cond), searches)
+    if agg:
+        fields.update([f for f in [agg["field"], *agg["by"]] if f])
+        inner = pred
+        pred = lambda doc: inner(doc)  # noqa: E731 - a fresh function object to carry the aggregation spec
+        pred.agg = agg
     fmap = {str(k).lower(): str(v) for k, v in (field_map or {}).items()}
     return pred, sorted(fields), fmap
+
+
+# ───────────────────────── aggregations ─────────────────────────
+
+_AGG_RX = re.compile(r"^(?P<search>.+?)\s*\|\s*(?P<func>count|min|max|avg|sum)\(\s*(?P<field>[\w.\-]*)\s*\)\s*"
+                     r"(?:by\s+(?P<by>[\w.\-]+(?:\s*,\s*[\w.\-]+)*)\s*)?(?P<op><=|>=|==|!=|<|>|=)\s*(?P<val>-?\d+(?:\.\d+)?)\s*$", re.I)
+_OPS = {">": lambda a, b: a > b, ">=": lambda a, b: a >= b, "<": lambda a, b: a < b, "<=": lambda a, b: a <= b,
+        "=": lambda a, b: a == b, "==": lambda a, b: a == b, "!=": lambda a, b: a != b}
+DEFAULT_TIMEFRAME = 3600
+
+
+def parse_timeframe(tf) -> int:
+    if tf in (None, ""):
+        return DEFAULT_TIMEFRAME
+    m = re.fullmatch(r"\s*(\d+)\s*([smhdM]?)\s*", str(tf))
+    if not m:
+        raise SigmaError(f"Cannot read timeframe '{tf}' (use e.g. 30s, 10m, 1h, 1d)")
+    n, unit = int(m.group(1)), m.group(2) or "s"
+    secs = n * {"s": 1, "m": 60, "h": 3600, "d": 86400, "M": 2592000}[unit]
+    if not 1 <= secs <= 30 * 86400:
+        raise SigmaError("timeframe must be between 1 second and 30 days")
+    return secs
+
+
+def _parse_aggregation(cond: str, timeframe):
+    if cond.count("|") > 1:
+        raise SigmaError("Only one aggregation per condition is supported")
+    m = _AGG_RX.match(cond.strip())
+    if not m:
+        raise SigmaError("Cannot read the aggregation. Use e.g. 'selection | count() by source_ip > 10' or 'sel | count(username) by src_ip >= 5'")
+    func, field = m.group("func").lower(), m.group("field") or ""
+    if func != "count" and not field:
+        raise SigmaError(f"{func}() needs a field, e.g. {func}(bytes)")
+    by = [b.strip() for b in (m.group("by") or "").split(",") if b.strip()]
+    return m.group("search").strip(), {"func": func, "field": field, "by": by, "op": m.group("op"), "value": float(m.group("val")),
+                                        "timeframe": parse_timeframe(timeframe), "text": cond.split("|", 1)[1].strip()}
+
+
+def _resolve_strict(doc: dict, field: str):
+    """Like _resolve, but an unknown field is None (grouping by the whole event text would be meaningless)."""
+    key = field.lower()
+    key = doc["__map__"].get(key, key).lower()
+    if key in doc and not key.startswith("__"):
+        return doc[key]
+    std = _ALIAS_TO_FIELD.get(key)
+    return doc.get(std) if std else None
+
+
+def _epoch(ts: str) -> float:
+    try:
+        return datetime.fromisoformat(str(ts).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def aggregate(items: list[tuple], agg: dict, min_id: int = -1) -> list[dict]:
+    """``items``: (epoch, doc, row) sorted by time. Returns one alert per group per window when the condition holds.
+    Only windows that end at an event with id > ``min_id`` can fire (so the live runner never re-alerts on history)."""
+    tf, op, limit = agg["timeframe"], _OPS[agg["op"]], agg["value"]
+    windows: dict[tuple, deque] = {}
+    last_fire: dict[tuple, float] = {}
+    alerts = []
+    for t, doc, row in items:
+        group = tuple(str(_resolve_strict(doc, f) or "") for f in agg["by"])
+        if agg["by"] and not any(group):
+            continue
+        w = windows.setdefault(group, deque())
+        w.append((t, doc, row))
+        while w and w[0][0] < t - tf:
+            w.popleft()
+        if row["id"] <= min_id:
+            continue
+        if agg["func"] == "count":
+            value = len({str(_resolve_strict(d, agg["field"])) for _, d, _ in w if _resolve_strict(d, agg["field"]) not in (None, "")}) \
+                if agg["field"] else len(w)
+        else:
+            nums = []
+            for _, d, _ in w:
+                try:
+                    nums.append(float(_resolve_strict(d, agg["field"])))
+                except (TypeError, ValueError):
+                    pass
+            if not nums:
+                continue
+            value = {"sum": sum(nums), "avg": sum(nums) / len(nums), "min": min(nums), "max": max(nums)}[agg["func"]]
+        if not op(value, limit):
+            continue
+        if group in last_fire and t - last_fire[group] < tf:
+            continue
+        last_fire[group] = t
+        alerts.append({"group": dict(zip(agg["by"], group)), "value": round(value, 2), "events": len(w), "start": w[0][0], "end": t,
+                       "row": row, "event_ids": [r["id"] for _, _, r in list(w)[-20:]], "bucket": int(t // tf)})
+    return alerts
+
+
+def agg_title(agg: dict, alert: dict) -> str:
+    grp = ", ".join(f"{k}={v}" for k, v in alert["group"].items())
+    fn = f"{agg['func']}({agg['field']})"
+    return f"{fn} = {alert['value']:g} in {agg['timeframe'] // 60 or 1} min" + (f" for {grp}" if grp else "")
 
 
 def compile_yara(text: str):
@@ -418,7 +529,7 @@ def _load(row) -> dict:
     rule = parse_yaml(row["rule_body"])[0]
     pred, fields, fm = compile_rule(rule, fmap)
     return {"pred": pred, "fields": fields, "fmap": fm, "level": rule.get("level"), "title": rule.get("title") or row["name"],
-            "tags": rule.get("tags") or []}
+            "tags": rule.get("tags") or [], "agg": getattr(pred, "agg", None)}
 
 
 def backtest(conn, rule_body: str, fmt: str = "sigma", field_map: dict | None = None, limit: int = 5000) -> dict:
@@ -429,10 +540,27 @@ def backtest(conn, rule_body: str, fmt: str = "sigma", field_map: dict | None = 
     else:
         pred, fields, _ = compile_rule(parse_yaml(rule_body)[0], field_map)
     rows = conn.execute("SELECT * FROM events WHERE source != 'sigma' ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    fm = {str(k).lower(): v for k, v in (field_map or {}).items()}
     hits = []
-    for r in rows:
-        if pred(event_doc(r, {str(k).lower(): v for k, v in (field_map or {}).items()})):
-            hits.append({k: r[k] for k in ("id", "ts", "source", "title", "source_ip", "username")})
+    agg = getattr(pred, "agg", None)
+    raw = 0
+    if agg:
+        items = []
+        for r in rows:
+            doc = event_doc(r, fm)
+            if pred(doc):
+                items.append((_epoch(r["ts"]), doc, r))
+        raw = len(items)
+        items.sort(key=lambda x: (x[0], x[2]["id"]))
+        for a in aggregate(items, agg):
+            r = a["row"]
+            hits.append({"id": r["id"], "ts": r["ts"], "source": "aggregation", "title": agg_title(agg, a),
+                         "source_ip": r["source_ip"], "username": r["username"]})
+        hits.reverse()
+    else:
+        for r in rows:
+            if pred(event_doc(r, fm)):
+                hits.append({k: r[k] for k in ("id", "ts", "source", "title", "source_ip", "username")})
     days = 0.0
     if rows:
         from datetime import datetime
@@ -442,9 +570,12 @@ def backtest(conn, rule_body: str, fmt: str = "sigma", field_map: dict | None = 
             days = max(0.04, (b - a).total_seconds() / 86400)
         except ValueError:
             days = 0.0
-    return {"tested": len(rows), "matches": len(hits), "per_day": round(len(hits) / days, 1) if days else None,
-            "sample": hits[:15], "coverage": coverage(fields, {str(k).lower(): v for k, v in (field_map or {}).items()}),
-            "ms": int((time.monotonic() - t0) * 1000)}
+    out = {"tested": len(rows), "matches": len(hits), "per_day": round(len(hits) / days, 1) if days else None,
+           "sample": hits[:15], "coverage": coverage(fields, {str(k).lower(): v for k, v in (field_map or {}).items()}),
+           "ms": int((time.monotonic() - t0) * 1000)}
+    if agg:
+        out["aggregation"] = {"condition": agg["text"], "timeframe": agg["timeframe"], "events_matched": raw}
+    return out
 
 
 def import_rules(conn, text: str, actor: str, enable: bool = True) -> list[dict]:
@@ -565,6 +696,12 @@ def run_rules(conn) -> dict:
                               (row["last_event_id"], BATCH)).fetchall()
         if not events:
             continue
+        if c.get("agg"):
+            hits = _run_aggregation(conn, row, c, events)
+            total += hits
+            conn.execute("UPDATE detection_rules SET last_event_id = ?, hits = hits + ?, last_hit_at = CASE WHEN ? > 0 THEN ? ELSE last_hit_at END, last_error = '' WHERE id = ?",
+                         (events[-1]["id"], hits, hits, now(), row["id"]))
+            continue
         hits = 0
         for ev in events:
             if not c["pred"](event_doc(ev, c["fmap"])):
@@ -582,6 +719,42 @@ def run_rules(conn) -> dict:
         conn.execute("UPDATE detection_rules SET last_event_id = ?, hits = hits + ?, last_hit_at = CASE WHEN ? > 0 THEN ? ELSE last_hit_at END, last_error = '' WHERE id = ?",
                      (events[-1]["id"], hits, hits, now(), row["id"]))
     return {"rules": len(rules), "matches": total}
+
+
+def _run_aggregation(conn, row, c, events) -> int:
+    """New events that match the search can complete a window that started with older events, so the window
+    history is read back from the store; only windows ending at a new event can fire."""
+    from . import store
+    agg = c["agg"]
+    fresh = [e for e in events if c["pred"](event_doc(e, c["fmap"]))]
+    if not fresh:
+        return 0
+    lo = min(_epoch(e["ts"]) for e in fresh) - agg["timeframe"]
+    hi_ts = max(e["ts"] for e in fresh)
+    lo_ts = datetime.fromtimestamp(max(0, lo), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    hist = conn.execute("SELECT * FROM events WHERE ts >= ? AND ts <= ? AND id <= ? AND source NOT IN ('sigma','aegis') ORDER BY ts, id LIMIT 50000",
+                        (lo_ts, hi_ts, events[-1]["id"])).fetchall()
+    items = []
+    for e in hist:
+        doc = event_doc(e, c["fmap"])
+        if c["pred"](doc):
+            items.append((_epoch(e["ts"]), doc, e))
+    hits = 0
+    for a in aggregate(items, agg, min_id=row["last_event_id"]):
+        ev = a["row"]
+        gkey = "|".join(f"{k}={v}" for k, v in a["group"].items()) or "all"
+        sev = LEVEL_SEVERITY.get(str(c["level"] or "").lower(), row["severity"])
+        group_ip = next((v for k, v in a["group"].items() if _ALIAS_TO_FIELD.get(k.lower(), k.lower()) == "source_ip"), "")
+        store.ingest_event(conn, {
+            "source": "sigma", "source_event_id": f"{row['id']}:agg:{gkey}:{a['bucket']}"[:250], "event_type": "sigma_aggregation",
+            "severity": max(sev, 1), "timestamp": ev["ts"], "source_ip": group_ip or ev["source_ip"], "username": ev["username"],
+            "asset_id": ev["asset_id"], "rule_id": f"sigma:{row['rule_uid'] or row['id']}",
+            "title": f"Sigma: {c['title']} ({agg_title(agg, a)})"[:200],
+            "message": f"{a['events']} matching events between {datetime.fromtimestamp(a['start'], timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')} and {ev['ts']}; sample ids {a['event_ids'][-10:]}"[:2000],
+            "evidence_ref": {"backend": "sigma", "rule_id": row["id"], "aggregation": agg["text"], "value": a["value"], "mitre": row["mitre_technique"]},
+        })
+        hits += 1
+    return hits
 
 
 def tick() -> None:
@@ -657,6 +830,21 @@ def self_test() -> dict:
         got = [bool(pred(event_doc(_Row({**e, "evidence_ref": "{}"})))) for e in _FIXTURE_EVENTS]
         if got != expected:
             bad.append(f"{parse_yaml(text)[0]['title']}: got {got} expected {expected}")
+    agg_rule = parse_yaml("""title: Brute force by source
+detection:
+  sel:
+    event_type: authentication_failure
+  timeframe: 10m
+  condition: sel | count() by src_ip >= 3
+""")[0]
+    apred, _, _ = compile_rule(agg_rule)
+    base = 1_800_000_000
+    seq = [(0, "1.1.1.1"), (60, "1.1.1.1"), (90, "2.2.2.2"), (120, "1.1.1.1"), (130, "1.1.1.1"), (2000, "1.1.1.1")]
+    items = [(base + t, event_doc(_Row({"id": k, "title": "x", "message": "", "source_ip": ip, "username": "", "event_type": "authentication_failure",
+                                        "evidence_ref": "{}"})), {"id": k}) for k, (t, ip) in enumerate(seq)]
+    fired = aggregate([x for x in items if apred(x[1])], apred.agg)
+    if [(a["group"]["src_ip"], a["events"]) for a in fired] != [("1.1.1.1", 3)]:
+        bad.append(f"aggregation fixture: got {[(a['group'], a['events']) for a in fired]}")
     _, ypred = compile_yara('rule webshell { strings: $a = "eval(" nocase $b = /base64_decode\\s*\\(/ condition: any of them }')
     if not ypred(event_doc(_Row({"title": "POST", "message": "<?php EVAL($_POST[x]); ?>", "source_ip": "", "username": "", "evidence_ref": "{}"}))):
         bad.append("yara fixture did not match")
@@ -667,4 +855,4 @@ def self_test() -> dict:
                 _load(r)
             except Exception:  # noqa: BLE001
                 broken += 1
-    return {"ok": not bad, "detail": "; ".join(bad) if bad else f"{len(_FIXTURE_RULES) + 1} fixtures match" + (f"; {broken} stored rule(s) fail to compile" if broken else "")}
+    return {"ok": not bad, "detail": "; ".join(bad) if bad else f"{len(_FIXTURE_RULES) + 2} fixtures match" + (f"; {broken} stored rule(s) fail to compile" if broken else "")}

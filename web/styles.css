@@ -1240,6 +1240,7 @@ details.fold[open] > summary::before { transform: rotate(90deg); }
 .act-warn { color: var(--high-text) !important; }
 .act-do { display: flex; align-items: center; gap: 8px; flex: none; justify-content: flex-end; }
 .act-do select { max-width: 170px; flex: 1; }
+.act-do .act-target { max-width: 190px; flex: 1; min-height: 34px; padding: 6px 10px; font-size: 13px; }
 .icmds { display: grid; gap: 10px; }
 .icmd { border: 1px solid var(--line); border-radius: 4px; padding: 10px 12px; background: var(--surface-2); }
 .icmd code { font-family: var(--mono); font-size: 13px; word-break: break-all; display: block; }

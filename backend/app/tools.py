@@ -51,6 +51,13 @@ BASE_TOOLS = [
         "incident_id": {"type": "integer", "description": "Numeric id, e.g. 3 for INC-0003"},
     }, ["incident_id"]),
     _fn("list_assets", "List known assets with their open-incident counts.", {}),
+    _fn("similar_incidents",
+        "Find past incidents that analysts already closed which resemble an incident or a description, with how each ended "
+        "(true positive, benign, false positive, noise) and the close reason. Use it as a prior, not as proof.", {
+            "incident_id": {"type": "integer", "description": "Find cases similar to this incident"},
+            "text": {"type": "string", "description": "Or describe the activity in words"},
+            "limit": {"type": "integer", "description": "Max cases (default 5, max 10)"},
+        }),
     _fn("ai_adversary_score",
         "AEGIS: score how likely a source IP is an autonomous AI-driven attacker (pacing, adaptation after blocks, "
         "LLM/MCP endpoint probing, agent clients, injection payloads, deception-trap hits). Omit ip to list top suspects.", {
@@ -326,6 +333,20 @@ def _get_incident(conn, a, actor):
     return inc
 
 
+def _similar_incidents(conn, a, actor):
+    from . import casebase
+    k = store.clamp(a.get("limit"), 1, 10, 5)
+    if a.get("incident_id"):
+        inc = store.get_incident(conn, store.clamp(a.get("incident_id"), 1, 10**9, 0))
+        if not inc:
+            raise ToolError("No such incident")
+        return {"similar": casebase.similar(conn, incident=inc, k=k, exclude_id=inc["id"])}
+    text = str(a.get("text") or "").strip()[:500]
+    if not text:
+        raise ToolError("Give incident_id or text")
+    return {"similar": casebase.similar(conn, text=text, k=k)}
+
+
 def _list_assets(conn, a, actor):
     rows = conn.execute(
         "SELECT a.id, a.name, a.ip, a.kind, a.criticality, "
@@ -482,7 +503,7 @@ HANDLERS = {
     "attack_forecast": _forecast, "patch_status": _patch_status,
     "run_server_command": lambda conn, a, actor: {"error": "Commands can only be run from the live chat, where an admin can approve each one."},
     "search_events": _search_events, "list_incidents": _list_incidents, "get_incident": _get_incident,
-    "list_assets": _list_assets, "propose_response_action": _propose, "ai_adversary_score": _ai_adversary,
+    "list_assets": _list_assets, "similar_incidents": _similar_incidents, "propose_response_action": _propose, "ai_adversary_score": _ai_adversary,
     "send_report_to_admins": _send_report, "wazuh_summary": _wazuh_summary, "search_wazuh_alerts": _wazuh_search,
     "snort_alerts": _snort_alerts, "get_logins": _get_logins, "openappsec_events": _openappsec_events, "wazuh_agents": _wazuh_agents, "wazuh_configuration_assessment": _wazuh_sca,
     "get_server_health": _server_health, "get_metric_history": _metric_history, "query_prometheus": _query_prometheus, "query_loki": _query_loki,

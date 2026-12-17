@@ -16,7 +16,7 @@ import json
 import re
 
 from . import insights, remote, store
-from .db import audit
+from .db import audit, now
 
 FIREWALL_COMMENT = "CERBERUS"
 
@@ -71,20 +71,63 @@ def available(conn, inc: dict) -> dict:
         out.append({"action": "unblock_ip", **ACTIONS["unblock_ip"], "servers": change_servers})
     if ip:
         out.append({"action": "collect_evidence", **ACTIONS["collect_evidence"], "servers": read_servers})
-    out.append({"action": "disable_account", **ACTIONS["disable_account"], "servers": []})
-    out.append({"action": "isolate_host", **ACTIONS["isolate_host"], "servers": []})
+    from . import responders
+    for act in ("disable_account", "isolate_host"):
+        conns = [{"id": r["id"], "name": r["name"], "label": r["label"]} for r in responders.for_action(conn, act)]
+        spec = dict(ACTIONS[act])
+        if conns:
+            spec.update(executable=True, label=f"{spec['label']} ({', '.join(c['name'] for c in conns)})",
+                        about=f"Sends an approval request; once an admin approves, {conns[0]['label'] if len(conns) == 1 else 'the chosen connector'} "
+                              f"carries it out with a time limit and recorded undo. Target: {default_target(conn, inc, act) or 'you will be asked'}.")
+        out.append({"action": act, **spec, "servers": [], "needs_server": False, "responders": conns, "target": default_target(conn, inc, act)})
+    aws = [{"id": r["id"], "name": r["name"], "label": r["label"]} for r in responders.for_action(conn, "block_ip")]
+    if aws:
+        for a in out:
+            if a["action"] == "block_ip":
+                a["responders"] = aws
     return {"actions": out, "blocked": blocked, "enabled": remote.settings(conn)["enabled"],
             "has_servers": bool(servers)}
 
 
+def default_target(conn, inc: dict, action: str) -> str:
+    if action == "isolate_host":
+        return inc.get("asset_name") or inc.get("asset_ip") or ""
+    if action == "disable_account":
+        row = conn.execute("SELECT username FROM events WHERE incident_id = ? AND username != '' ORDER BY id DESC LIMIT 1", (inc["id"],)).fetchone()
+        return row["username"] if row else ""
+    return inc.get("source_ip") or ""
+
+
+def request_connector_action(conn, inc: dict, action: str, target: str, actor: str) -> dict:
+    """Containment through a connector always goes through an approval, even when an admin asks for it."""
+    from datetime import datetime, timedelta, timezone
+    from . import respond, triage
+    from .db import iso
+    target = (target or default_target(conn, inc, action)).strip()
+    if not target:
+        raise ValueError(f"No target for {action.replace('_', ' ')}: give a {'host' if action == 'isolate_host' else 'user name'}")
+    expires = iso(datetime.now(timezone.utc) + timedelta(hours=24))
+    cur = conn.execute("INSERT INTO approvals (incident_id, action, target, rationale, requested_by, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                       (inc["id"], action, target[:200], f"Requested by {actor} from {inc['ref']}: {inc['title']}"[:1000], actor, now(), expires))
+    triage._note(conn, inc["id"], "action", actor, f"Requested **{ACTIONS[action]['label'].lower()}** for `{target}` (approval #{cur.lastrowid}).")
+    respond.chat_pending(conn, "approval", cur.lastrowid, f"{actor} requests: {action} {target}", f"{inc['ref']}: {inc['title']}", inc.get("severity") or 7)
+    audit(conn, actor, "incident.action_requested", {"incident_id": inc["id"], "action": action, "target": target, "approval_id": cur.lastrowid})
+    return {"recorded": True, "executable": True, "approval_id": cur.lastrowid, "target": target,
+            "note": f"Sent for approval (#{cur.lastrowid}). Approve it under Approvals or On-call to run it."}
+
+
 def run_action(conn, incident_id: int, action: str, server: str, actor: str, ttl_hours: int | None = None,
-               on_expiry: str | None = None) -> dict:
+               on_expiry: str | None = None, target: str = "") -> dict:
     inc = store.get_incident(conn, incident_id)
     if not inc:
         raise ValueError("No such incident")
     spec = ACTIONS.get(action)
     if not spec:
         raise ValueError("Unknown action")
+    if action in ("disable_account", "isolate_host"):
+        from . import responders
+        if responders.for_action(conn, action):
+            return request_connector_action(conn, inc, action, target, actor)
     ip = inc.get("source_ip") or ""
     if spec["needs"] == "ip" and not _valid_ip(ip):
         raise ValueError("This incident has no valid source IP to act on")
