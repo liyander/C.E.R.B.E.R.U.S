@@ -161,6 +161,8 @@ def triage_context(conn, incident: dict, *, before: str = "", exclude_id: int | 
             meta["prompt_version"] += "+skill"
     if cfg["use_cases"] and cfg["cases_k"]:
         cases = casebase.similar(conn, incident=incident, k=cfg["cases_k"], exclude_id=exclude_id or incident.get("id"), before=before, human_only=True)
+        from . import counter
+        cases = counter.safe_cases(conn, cases, incident.get("id"))
         if cases:
             extra = casebase.prompt_block(cases)
             meta["similar_ids"] = [c["id"] for c in cases]

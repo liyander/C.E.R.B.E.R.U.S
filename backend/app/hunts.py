@@ -204,7 +204,13 @@ def run_hunt(conn, h: dict, actor: str = "AI hunt") -> dict:
         return {"id": hid, "status": "failed", "error": str(exc)[:300]}
     run = run or {}
     res = parse_result(run.get("reply") or "")
-    status = "failed" if run.get("status") == "failed" else "found" if res["found"] else "clear"
+    from . import counter
+    tainted = counter.run_was_tainted(run)
+    status = "failed" if run.get("status") == "failed" else "found" if res["found"] else "inconclusive" if tainted else "clear"
+    if tainted and not res["found"]:
+        # The agent read telemetry that tries to manipulate AI; "nothing found" may be exactly what the attacker asked for.
+        res = {**res, "summary": "Inconclusive: the hunt read telemetry containing instructions aimed at AI, so a clean result cannot be trusted. "
+                                 + (res["summary"] or "")}
     conn.execute("UPDATE ai_hunts SET run_id = ?, status = ?, found = ?, severity = ?, confidence = ?, summary = ?, evidence_json = ?, tokens = ? WHERE id = ?",
                  (run.get("id", ""), status, int(res["found"]), res["severity"], res["confidence"], res["summary"] or (run.get("error") or "")[:500],
                   json.dumps(res["evidence"]), int(run.get("total_tokens") or 0), hid))

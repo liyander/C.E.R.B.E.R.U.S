@@ -285,6 +285,8 @@ def init_db() -> None:
         _migrate(conn)
         reliability.migrate(conn)
         aiquality.migrate(conn)
+        from . import counter
+        counter.migrate(conn)
         harness.seed_defaults(conn)
         council.seed_defaults(conn)
         aegis.seed(conn)

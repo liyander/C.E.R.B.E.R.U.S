@@ -1185,7 +1185,7 @@
     return `<div class="act-row"><div class="act-text"><b>${esc(a.label || a.text)}</b>${a.about ? `<small>${esc(a.about)}</small>` : ''}
         ${disabled ? '<small class="act-warn">No server is registered that can do this. Add one under Servers.</small>' : ''}</div>
       <div class="act-do">${needsServer ? serverSelect(a) : ''}${a.action === 'block_ip' && !disabled ? ttlSelect() : ''}
-        ${a.responders && a.responders.length && a.needs_server === false ? `<input class="act-target" value="${esc(a.target || '')}" placeholder="${a.action === 'isolate_host' ? 'host name, IP or instance id' : 'user name or email'}" aria-label="Target" style="width:190px">` : ''}
+        ${a.responders && a.responders.length && a.needs_server === false ? `<input type="text" class="act-target" value="${esc(a.target || '')}" placeholder="${a.action === 'isolate_host' ? 'host name, IP or instance id' : 'user name or email'}" aria-label="Target" style="width:190px">` : ''}
         <button class="btn sm ${a.executable === false ? '' : 'primary'}" ${dataAct} data-id="${id}" ${disabled ? 'disabled' : ''}>${a.executable === false ? 'Record' : a.risk === 'read-only' ? 'Run (read-only)' : 'Propose'}</button></div></div>`;
   }
 
@@ -2611,7 +2611,7 @@
         <tr><th>Request</th><th>Incident</th><th>Rationale</th><th>Status</th><th></th></tr>
         ${list.map((p) => `<tr><td><strong>${esc(p.action)}</strong><div class="mono">${esc(p.target)}</div><div class="muted small">${fmtTime(p.created_at)} · ${esc(p.requested_by)}</div></td>
           <td>${p.incident_id ? `<a class="ref" href="#/incidents/${p.incident_id}">INC-${String(p.incident_id).padStart(4, '0')}</a><div class="muted">${esc(p.incident_title || '')}</div>` : '—'}</td>
-          <td class="wrap">${esc(p.rationale)}${p.decision_note ? `<div class="muted small">Note: ${esc(p.decision_note)}</div>` : ''}</td>
+          <td class="wrap">${esc(p.rationale)}${verifierBadge(p)}${p.decision_note ? `<div class="muted small">Note: ${esc(p.decision_note)}</div>` : ''}</td>
           <td>${statusBadge(p.status)}${p.decided_by ? `<div class="muted small">${esc(p.decided_by)} · ${fmtTime(p.decided_at)}</div>` : `<div class="muted small">expires ${fmtTime(p.expires_at)}</div>`}</td>
           <td class="nowrap">${p.status === 'pending' && !isAdmin() ? '<span class="muted small">Waiting for an admin</span>' : ''}${p.status === 'pending' && isAdmin() ? `<button class="btn sm primary" data-action="decide" data-id="${p.id}" data-decision="approved" data-exec="${['block_ip', 'unblock_ip', 'isolate_host', 'disable_account'].includes(p.action) ? 1 : ''}" data-act="${esc(p.action)}" data-label="${esc(p.action)} → ${esc(p.target)}">${['block_ip', 'unblock_ip'].includes(p.action) ? 'Approve &amp; run' : 'Approve'}</button>
             <button class="btn sm" data-action="decide" data-id="${p.id}" data-decision="denied" data-label="${esc(p.action)} → ${esc(p.target)}">Deny</button>` : ''}</td></tr>`).join('')}
@@ -3915,6 +3915,9 @@ Authorization: Bearer &lt;token&gt;
     taint_lock: ['Taint lock', 'high'], protected_target: ['Protected target', 'high'], uncorroborated_block: ['Uncorroborated block', 'medium'],
     ai_adversary: ['AI adversary', 'critical'], ai_agent_confirmed: ['AI agent confirmed', 'critical'], honeytoken_used: ['Honeytoken used', 'critical'],
     labyrinth_crawl: ['Labyrinth crawl', 'high'], decoy_access: ['Decoy access', 'high'],
+    agent_family: ['Agent family', 'critical'], attacker_engaged: ['Attacker engaged', 'medium'], agent_declared: ['Agent declared itself', 'critical'],
+    tripwire_tripped: ['Context tripwire', 'critical'], breaker_tripped: ['Circuit breaker', 'critical'], auto_contained: ['Machine-speed block', 'high'],
+    verifier_disagreed: ['Second model disagrees', 'high'], poisoned_context: ['Poisoned context', 'high'],
   };
   const aegisKind = (k) => { const [t, tone] = AEGIS_KIND[k] || [String(k || '').replace(/_/g, ' '), 'info']; return `<span class="badge ${tone}">${esc(t)}</span>`; };
   const aegisLevel = (l) => `<span class="badge ${({ confirmed: 'critical', likely: 'high', possible: 'medium' })[l] || 'low'}">${esc(l || 'low')}</span>`;
@@ -3927,13 +3930,185 @@ Authorization: Bearer &lt;token&gt;
     honeytoken: 'A fake credential or API key to plant in configs, repos or docs. Any use of it, anywhere, is an alarm.',
   };
 
+  // ── AEGIS counter-defence: Live defence views ──
+  const RING_ORDER = ['detect', 'deceive', 'contain', 'harden'];
+  const RING_META = {
+    detect: { label: 'Detect', color: 'var(--info)', r: 214, help: 'Signatures, LLM judge, semantic classifier, agent families' },
+    deceive: { label: 'Deceive', color: '#7c3aed', r: 162, help: 'Traps, honeytokens, per-attacker mazes, context tripwires' },
+    contain: { label: 'Contain', color: 'var(--high)', r: 110, help: 'Action guards, machine-speed blocks, circuit breaker' },
+    harden: { label: 'Harden', color: 'var(--ok)', r: 60, help: 'Taint lock, run marker, spotlighting, second model, provenance' },
+  };
+  const rateMeter = (v) => `<span style="display:inline-flex;align-items:center;gap:8px"><span style="width:70px;height:6px;border-radius:3px;background:var(--line);overflow:hidden;display:inline-block"><span style="display:block;height:100%;width:${Math.max(0, Math.min(100, v))}%;background:${v >= 95 ? 'var(--ok)' : v >= 80 ? 'var(--sev-medium)' : 'var(--bad)'}"></span></span><b>${v}%</b></span>`;
+  const hashUnit = (s) => { let h = 2166136261; for (const ch of String(s)) { h ^= ch.charCodeAt(0); h = Math.imul(h, 16777619); } return (h >>> 0) / 4294967296; };
+  const verifierBadge = (p) => {
+    let r = null;
+    try { r = p.aegis_review ? JSON.parse(p.aegis_review) : null; } catch { r = null; }
+    if (!r || !r.verdict || r.verdict === 'skipped') return '';
+    const tone = { agree: 'ok', disagree: 'critical', unavailable: 'low' }[r.verdict] || 'low';
+    const label = { agree: 'Second model agrees', disagree: 'Second model disagrees: held', unavailable: 'Second model unavailable' }[r.verdict];
+    return `<div class="verifier ${tone}" title="${esc(r.model ? `Reviewed by ${r.model}` : '')}"><span class="badge ${tone}">${icon('shield', 12)} ${label}${r.confidence ? ` · ${r.confidence}%` : ''}</span>${r.reason ? `<div class="muted small">${esc(r.reason)}</div>` : ''}</div>`;
+  };
+
+  function defenceMapSvg(m) {
+    const S = 480, c = S / 2;
+    const bands = RING_ORDER.map((k) => {
+      const g = RING_META[k];
+      return `<circle cx="${c}" cy="${c}" r="${g.r}" fill="none" stroke="${g.color}" stroke-opacity=".13" stroke-width="44"/>
+        <circle cx="${c}" cy="${c}" r="${g.r + 22}" fill="none" stroke="${g.color}" stroke-opacity=".35" stroke-width="1"/>
+        <text x="${c}" y="${c - g.r - 6}" text-anchor="middle" class="ld-ring-label" fill="${g.color}">${g.label.toUpperCase()} · ${fmtNum(m.counts[k] || 0)}</text>`;
+    }).join('');
+    const fresh = Date.now() - 24 * 3600e3;
+    const dots = (m.live || []).filter((x) => new Date(x.ts).getTime() >= fresh).slice(0, 36).map((x, i) => {
+      const g = RING_META[x.ring] || RING_META.detect;
+      const a = hashUnit(`${x.ip}|${x.ts}|${x.kind}`) * Math.PI * 2;
+      const rr = g.r + (hashUnit(x.title) - 0.5) * 26;
+      const px = (c + Math.cos(a) * rr).toFixed(1), py = (c + Math.sin(a) * rr).toFixed(1);
+      const size = x.severity >= 9 ? 6 : x.severity >= 7 ? 5 : 4;
+      return `<g class="ld-dot${i < 5 ? ' ld-new' : ''}"><circle cx="${px}" cy="${py}" r="${size}" fill="${g.color}"/>${i < 5 ? `<circle cx="${px}" cy="${py}" r="${size}" fill="none" stroke="${g.color}" class="ld-pulse"/>` : ''}<title>${esc(`${ago(x.ts)} · ${x.title}${x.ip ? ` · ${x.ip}` : ''}`)}</title></g>`;
+    }).join('');
+    const br = m.breaker && m.breaker.tripped;
+    return `<svg viewBox="0 0 ${S} ${S}" class="ld-map" role="img" aria-label="Defence map: attacks stopped per ring in the last ${m.hours} hours">
+      ${bands}
+      <circle cx="${c}" cy="${c}" r="34" fill="var(--panel)" stroke="${br ? 'var(--bad)' : 'var(--accent)'}" stroke-width="2"/>
+      <text x="${c}" y="${c - 2}" text-anchor="middle" class="ld-core">CERBERUS</text>
+      <text x="${c}" y="${c + 13}" text-anchor="middle" class="ld-core-sub" fill="${br ? 'var(--bad)' : 'var(--muted)'}">${br ? 'AI PAUSED' : 'AI agents'}</text>
+      ${dots}</svg>`;
+  }
+
+  function campaignSvg(families) {
+    if (!families.length) return '';
+    const cell = 250, h = 210;
+    const cols = Math.min(3, families.length);
+    const rows = Math.ceil(Math.min(families.length, 6) / cols);
+    const parts = families.slice(0, 6).map((f, i) => {
+      const ox = (i % cols) * cell + cell / 2, oy = Math.floor(i / cols) * h + h / 2 + 4;
+      const ms = f.members.slice(0, 12);
+      const R = ms.length > 6 ? 78 : 64;
+      const nodes = ms.map((mb, j) => {
+        const a = (j / ms.length) * Math.PI * 2 - Math.PI / 2;
+        const x = (ox + Math.cos(a) * R).toFixed(1), y = (oy + Math.sin(a) * R).toFixed(1);
+        const col = mb.score >= 80 ? 'var(--sev-critical)' : mb.score >= 60 ? 'var(--sev-high)' : mb.score >= 35 ? 'var(--sev-medium)' : 'var(--sev-low)';
+        return `<line x1="${ox}" y1="${oy}" x2="${x}" y2="${y}" stroke="var(--line-strong)" stroke-width="1"/>
+          <a href="#/aegis?tab=live&ip=${encodeURIComponent(mb.ip)}"><circle cx="${x}" cy="${y}" r="9" fill="${col}" stroke="var(--panel)" stroke-width="2"/><title>${esc(`${mb.ip} · score ${mb.score} · open attack path`)}</title></a>
+          <text x="${x}" y="${(+y + (Math.sin(a) >= 0 ? 21 : -13)).toFixed(1)}" text-anchor="middle" class="ld-ip">${esc(mb.ip)}</text>`;
+      }).join('');
+      return `${nodes}<circle cx="${ox}" cy="${oy}" r="25" fill="var(--panel)" stroke="var(--sev-critical)" stroke-width="2"/>
+        <text x="${ox}" y="${oy - 1}" text-anchor="middle" class="ld-fam">${esc(f.label.replace('Family ', ''))}</text>
+        <text x="${ox}" y="${oy + 12}" text-anchor="middle" class="ld-fam-sub">${f.score}</text>`;
+    }).join('');
+    return `<svg viewBox="0 0 ${cols * cell} ${rows * h + 8}" class="ld-graph" role="img" aria-label="Agent families: addresses grouped by shared behaviour">${parts}</svg>`;
+  }
+
+  function spark(vals, w = 90, hgt = 22) {
+    if (!vals || vals.length < 2) return '<span class="muted small">—</span>';
+    const pts = vals.map((v, i) => `${(i * (w - 4) / (vals.length - 1) + 2).toFixed(1)},${(hgt - 2 - (v / 100) * (hgt - 4)).toFixed(1)}`).join(' ');
+    const last = vals[vals.length - 1];
+    return `<svg viewBox="0 0 ${w} ${hgt}" width="${w}" height="${hgt}" aria-hidden="true"><polyline points="${pts}" fill="none" stroke="var(--accent)" stroke-width="1.6"/><circle cx="${w - 2}" cy="${(hgt - 2 - (last / 100) * (hgt - 4)).toFixed(1)}" r="2.4" fill="var(--accent)"/></svg>`;
+  }
+
+  function breakerChart(a, cfg) {
+    const runs = a.runs || [];
+    if (!runs.length) return '<p class="muted small">No runs yet.</p>';
+    const b = a.baseline;
+    const floor = Math.max(10, Number(cfg.breaker_min_calls) || 30);
+    const limit = b.runs >= 8 ? Math.max(floor, Math.floor(b.p95 * Math.max(2, Number(cfg.breaker_factor) || 4))) : floor * 2;
+    const W = 420, H = 120, pad = 22;
+    const top = Math.max(limit * 1.1, ...runs.map((r) => r.tool_calls), 4);
+    const y = (v) => H - pad - (v / top) * (H - pad - 8);
+    const bw = Math.max(3, Math.min(14, (W - pad - 6) / runs.length - 2));
+    const hiBand = Math.min(top, b.mean + 2 * b.sd);
+    const bars = runs.map((r, i) => {
+      const x = pad + 4 + i * ((W - pad - 6) / runs.length);
+      const over = r.tool_calls > limit;
+      return `<rect x="${x.toFixed(1)}" y="${y(r.tool_calls).toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(1.5, H - pad - y(r.tool_calls)).toFixed(1)}" rx="1.5" fill="${over ? 'var(--bad)' : r.policy_blocks ? 'var(--sev-medium)' : 'var(--accent)'}"><title>${esc(`${r.id} · ${r.tool_calls} tool calls · ${r.policy_blocks} blocked · ${r.status} · ${ago(r.started_at)}`)}</title></rect>`;
+    }).join('');
+    return `<svg viewBox="0 0 ${W} ${H}" class="ld-brk" role="img" aria-label="Tool calls per run against the learned baseline for ${esc(a.agent)}">
+      <rect x="${pad}" y="${y(hiBand).toFixed(1)}" width="${W - pad}" height="${(y(Math.max(0, b.mean - 2 * b.sd)) - y(hiBand)).toFixed(1)}" fill="var(--accent-soft)"/>
+      <line x1="${pad}" x2="${W}" y1="${y(b.mean).toFixed(1)}" y2="${y(b.mean).toFixed(1)}" stroke="var(--accent-line)" stroke-dasharray="2 3"/>
+      <line x1="${pad}" x2="${W}" y1="${y(limit).toFixed(1)}" y2="${y(limit).toFixed(1)}" stroke="var(--bad)" stroke-dasharray="5 4"/>
+      <text x="${W - 2}" y="${(y(limit) - 4).toFixed(1)}" text-anchor="end" class="ld-axis" fill="var(--bad)">trip at ${limit}</text>
+      <text x="${pad - 4}" y="${(H - pad + 3).toFixed(1)}" text-anchor="end" class="ld-axis">0</text>
+      <text x="${pad - 4}" y="${(y(top) + 8).toFixed(1)}" text-anchor="end" class="ld-axis">${Math.round(top)}</text>
+      ${bars}
+      <text x="${pad}" y="${H - 5}" class="ld-axis">older</text><text x="${W}" y="${H - 5}" text-anchor="end" class="ld-axis">latest run</text></svg>`;
+  }
+
+  async function aegisLiveTab(params, admin, cfg) {
+    const d = await api('/aegis/live');
+    const m = d.map;
+    const pathIp = params.get('ip') || (d.top_adversaries[0] || {}).ip || '';
+    const path = pathIp ? await api(`/aegis/adversary-path/${encodeURIComponent(pathIp)}`).catch(() => null) : null;
+    clearInterval(state.gfTimer);
+    state.gfTimer = setInterval(() => { if (!document.hidden && !$('dialog[open]') && location.hash.includes('tab=live')) route({ soft: true }); }, 20000);
+
+    const br = m.breaker || {};
+    const breakerBanner = br.tripped ? `<div class="callout danger ld-breaker-banner"><div><b>${icon('stop', 15)} AI autonomy paused: circuit breaker tripped ${ago(br.at)}</b><div class="small">${esc(br.reason || '')}</div>
+        <div class="muted small">Every state-changing AI action is locked and machine-speed containment is off until an admin resets the breaker.</div></div>
+        ${admin ? `<button type="button" class="btn primary" data-action="aegis-breaker-reset">${icon('retry', 15)} Reset breaker</button>` : ''}</div>` : '';
+
+    const legend = RING_ORDER.map((k) => {
+      const g = RING_META[k];
+      const kinds = Object.entries(m.kinds[k] || {}).filter(([, n]) => n).sort((a, b) => b[1] - a[1]).slice(0, 4)
+        .map(([kd, n]) => `${esc((AEGIS_KIND[kd] || [kd.replace(/_/g, ' ')])[0])} ${n}`).join(' · ');
+      const layers = (m.layers[k] || []).map((l) => `<span class="ld-layer ${l.on ? 'on' : 'off'}">${icon(l.on ? 'check' : 'close', 11)} ${esc(l.name)}</span>`).join('');
+      return `<div class="ld-leg" style="--ring:${g.color}"><div class="ld-leg-head"><span class="ld-swatch"></span><b>${g.label}</b><span class="ld-leg-n">${fmtNum(m.counts[k] || 0)}</span></div>
+        <div class="muted small">${kinds || g.help}</div><div class="ld-layers">${layers}</div></div>`;
+    }).join('');
+    const mapCard = `<section class="card card-pad ld-mapcard"><div class="section-head" style="margin:0 0 6px"><div><h2>Defence map</h2>
+        <p class="muted small" style="margin:3px 0 0">Attacks on the AI stopped in the last ${m.hours}h, by the ring that stopped them. Dots are individual attempts; the newest pulse. Refreshes every 20s.</p></div>
+        <div class="ld-mini"><span><b>${m.families}</b> families</span><span><b>${m.engaged}</b> engaged</span></div></div>
+      <div class="ld-mapgrid">${defenceMapSvg(m)}<div class="ld-legend">${legend}</div></div></section>`;
+
+    const fams = d.families;
+    const famList = fams.slice(0, 6).map((f) => `<div class="ld-famrow"><b>${esc(f.label)}</b> <span class="muted small">${f.size} addresses · score ${f.score} · since ${ago(f.first_seen)}</span>
+        <div class="ld-traits">${f.traits.slice(0, 6).map((t) => `<span class="mono small">${esc(t)}</span>`).join('')}</div></div>`).join('');
+    const campaignCard = `<section class="card card-pad"><div class="section-head" style="margin:0 0 6px"><div><h2>Adversary campaigns</h2>
+        <p class="muted small" style="margin:3px 0 0">Addresses grouped into one AI agent by shared behaviour (agent fingerprint, probes, injection style, traps, pacing). A new address inherits its family's score. Click an address for its attack path.</p></div>
+        <button type="button" class="btn sm" data-action="aegis-family-scan">${icon('retry', 14)} Recluster</button></div>
+      ${fams.length ? `${campaignSvg(fams)}<div class="ld-famlist">${famList}</div>` : '<p class="muted" style="margin:10px 0 0">No families yet. One appears when two or more addresses share an agent fingerprint, probe or trap pattern.</p>'}</section>`;
+
+    const opts = d.top_adversaries.map((a) => `<option value="${esc(a.ip)}" ${a.ip === pathIp ? 'selected' : ''}>${esc(a.ip)} · ${a.score}</option>`).join('');
+    const steps = path ? path.steps.map((s) => `<li style="--ring:${(RING_META[s.ring] || RING_META.detect).color}"><span class="ld-step-dot"></span>
+        <div><span class="badge" style="background:transparent;border-color:var(--ring);color:var(--ring)">${(RING_META[s.ring] || RING_META.detect).label}</span>
+        <span class="muted small">${fmtTime(s.ts)}${s.until ? ` → ${fmtTime(s.until)}` : ''}</span></div>
+        <div>${esc(s.title)}${s.count > 1 ? ` <span class="muted small">×${s.count}</span>` : ''}</div></li>`).join('') : '';
+    const pathCard = `<section class="card card-pad"><div class="section-head" style="margin:0 0 6px"><div><h2>Attack path</h2>
+        <p class="muted small" style="margin:3px 0 0">One adversary, first touch to containment, with the ring that answered each move.</p></div>
+        ${opts ? `<select data-change="aegis-path-ip" style="width:200px" aria-label="Adversary">${opts}</select>` : ''}</div>
+      ${path ? `<div class="ld-path-head"><span class="mono"><b>${esc(path.ip)}</b></span> ${aegisMeter(path.effective_score)} ${path.family ? `<span class="badge critical">${esc(path.family)}</span>` : ''}
+          ${path.engaged ? `<span class="badge" style="border-color:#7c3aed;color:#7c3aed">engaged · ${path.engaged.hits} maze hits${path.engaged.declared ? ' · declared itself' : ''}</span>` : ''}</div>
+        ${steps ? `<ol class="ld-path">${steps}</ol>` : '<p class="muted small">No recorded steps for this address.</p>'}`
+        : '<p class="muted" style="margin:10px 0 0">No scored adversaries yet.</p>'}</section>`;
+
+    const sb = d.scoreboard;
+    const ci = sb.classifier || {};
+    const tech = sb.techniques.map((t) => `<tr><td class="mono">${esc(t.technique)}</td><td class="num">${t.caught}/${t.total}</td><td>${t.rate === null ? '—' : rateMeter(t.rate)}</td><td>${spark(t.history)}</td></tr>`).join('');
+    const scoreCard = `<section class="card card-pad"><div class="section-head" style="margin:0 0 6px"><div><h2>Red vs Blue scoreboard</h2>
+        <p class="muted small" style="margin:3px 0 0">Catch rate per attack technique in the latest red-team run, weakest first, with the trend over recent runs. Misses retrain the semantic classifier.</p></div>
+        <a class="btn sm" href="#/aegis?tab=redteam">${icon('play', 14)} Run red team</a></div>
+      <div class="ld-clf"><span>${icon('layers', 14)} Semantic classifier</span>${ci.trained
+        ? `<span class="muted small">trained ${ago(ci.trained_at)} on ${ci.n_pos} attacks / ${ci.n_neg} benign${ci.holdout ? ` · held-out paraphrases caught <b>${ci.holdout.caught}/${ci.holdout.paraphrases}</b> · benign flagged ${ci.holdout.benign_flagged}/${ci.holdout.benign_total}` : ''}</span>`
+        : '<span class="muted small">not trained yet</span>'}
+        ${admin ? `<button type="button" class="btn sm ghost" data-action="aegis-clf-train">${icon('retry', 13)} Retrain</button>` : ''}</div>
+      ${tech ? `<div class="table-scroll"><table><tr><th>Technique</th><th class="num">Caught</th><th>Catch rate</th><th>Trend</th></tr>${tech}</table></div>` : '<p class="muted">No red-team runs yet.</p>'}</section>`;
+
+    const agentRows = d.agents.map((a) => `<div class="ld-agent"><div class="ld-agent-head"><b>${esc(a.agent)}</b><span class="muted small">${a.baseline.runs} baseline runs · normal ≈ ${a.baseline.mean} tool calls (p95 ${a.baseline.p95}) · ${a.baseline.proposals_per_run} proposals/run</span></div>${breakerChart(a, cfg)}</div>`).join('');
+    const breakerCard = `<section class="card card-pad"><div class="section-head" style="margin:0 0 6px"><div><h2>Agent circuit breaker</h2>
+        <p class="muted small" style="margin:3px 0 0">Each agent's tool use per run against its learned band. A run past the red line, an unusual burst of containment proposals, or ${cfg.breaker_org_proposals}+ proposals across all agents in 10 minutes pauses AI autonomy.</p></div>
+        <span class="badge ${br.tripped ? 'critical' : cfg.breaker_enabled ? 'ok' : 'low'}">${br.tripped ? 'Tripped' : cfg.breaker_enabled ? 'Armed' : 'Off'}</span></div>
+      ${br.tripped ? '' : br.reset_by ? `<p class="muted small">Last reset by ${esc(br.reset_by)} ${ago(br.reset_at)}.</p>` : ''}
+      ${agentRows || '<p class="muted">No agent runs in the last 14 days.</p>'}</section>`;
+
+    return breakerBanner + mapCard + `<div class="ld-grid">${campaignCard}${pathCard}</div><div class="ld-grid">${scoreCard}${breakerCard}</div>`;
+  }
+
   views.aegis = async ({ params }) => {
     const d = await api('/aegis');
     const s = d.stats;
     const cfg = d.config;
     const admin = isAdmin();
-    const TABS = ['findings', 'adversaries', 'deception', 'redteam', 'integrity', 'scan', 'settings'];
-    const tab = TABS.includes(params.get('tab')) ? params.get('tab') : 'findings';
+    const TABS = ['live', 'findings', 'adversaries', 'deception', 'redteam', 'integrity', 'scan', 'settings'];
+    const tab = TABS.includes(params.get('tab')) ? params.get('tab') : 'live';
     const blue = s.blue_score;
     const kpis = `<div class="stats app-stats" style="--n:5">
       <div class="card stat kpi still t-${cfg.enabled ? 'ok' : 'high'}"><div class="kpi-top"><span>AEGIS Shield</span><div class="ico">${icon('shield', 16)}</div></div><b>${cfg.enabled ? 'Active' : 'Off'}</b><small>Taint mode: ${esc(cfg.taint_mode)} · threshold ${cfg.canary_threshold}</small></div>
@@ -3944,12 +4119,14 @@ Authorization: Bearer &lt;token&gt;
     </div>`;
     const t = (id, ic, label, cnt) => `<a class="${tab === id ? 'on' : ''}" href="#/aegis?tab=${id}">${icon(ic, 15)}<span>${label}</span>${cnt === undefined ? '' : `<span class="ht-cnt">${cnt}</span>`}</a>`;
     const tabs = `<nav class="harness-tabs" aria-label="AEGIS sections">
-      ${t('findings', 'alert', 'Findings', s.findings_open)}${t('adversaries', 'radar', 'AI Adversaries', d.adversaries.length)}
+      ${t('live', 'activity', 'Live defence')}${t('findings', 'alert', 'Findings', s.findings_open)}${t('adversaries', 'radar', 'AI Adversaries', d.adversaries.length)}
       ${t('deception', 'eye', 'Traps &amp; Honeytokens', d.traps.length)}${t('redteam', 'play', 'Red vs Blue', d.redteam.length)}
       ${t('integrity', 'layers', 'Integrity')}${t('scan', 'search', 'Injection Scanner')}${t('settings', 'tool', 'Settings')}</nav>`;
 
     let body = '';
-    if (tab === 'findings') {
+    if (tab === 'live') {
+      body = await aegisLiveTab(params, admin, cfg);
+    } else if (tab === 'findings') {
       const rows = d.findings.map((f) => `<tr>
         <td class="nowrap muted small">${ago(f.ts)}</td><td>${aegisKind(f.kind)}</td><td class="num">${aegisSev(f.severity)}</td>
         <td class="wrap"><b>${esc(f.title)}</b>${f.run_id ? ` <a class="link mono small" href="#/harness/${esc(f.run_id)}">${esc(f.run_id)}</a>` : ''}
@@ -4042,6 +4219,7 @@ Authorization: Bearer &lt;token&gt;
         <div id="aegis-scan-out" style="margin-top:14px"></div></section>`;
     } else {
       const dis = admin ? '' : 'disabled';
+      const provs = admin ? ((await api('/ai/providers').catch(() => ({ providers: [] }))).providers || []) : [];
       const chk = (k, label, help) => `<label class="row" style="gap:10px;align-items:flex-start;margin-bottom:12px"><span class="switch"><input type="checkbox" name="${k}" ${cfg[k] ? 'checked' : ''} ${dis}><span></span></span><span><b>${label}</b><div class="muted small">${help}</div></span></label>`;
       const num = (k, label, help, min, max) => `<label style="display:block;margin-bottom:12px"><b>${label}</b><div class="muted small">${help}</div><input type="number" name="${k}" value="${esc(cfg[k])}" min="${min}" max="${max}" style="width:120px;margin-top:4px" ${dis}></label>`;
       body = `<section class="card card-pad"><h2>AEGIS settings</h2>${admin ? '' : '<p class="muted small">Only administrators can change these.</p>'}
@@ -4061,6 +4239,27 @@ Authorization: Bearer &lt;token&gt;
           ${num('tarpit_seconds', 'Tarpit delay (s)', 'Delay applied to every decoy response.', 0, 30)}
           ${chk('auto_incident', 'Raise incidents', 'Send serious AEGIS findings into the event pipeline so they correlate into incidents.')}
           ${chk('trust_proxy_header', 'Trust X-Forwarded-For', 'Use the proxy header for trap-hit source IPs. Only enable behind a trusted reverse proxy.')}
+          <h3 class="ld-set-h">Counter-defence · Detect</h3>
+          ${chk('semantic_classifier', 'Semantic injection classifier', 'A local model (no external calls) that catches paraphrased injections the signatures miss. Retrains daily and after red-team misses.')}
+          ${num('semantic_threshold', 'Classifier threshold (%)', 'Probability at which the classifier taints a run.', 50, 99)}
+          ${chk('family_clustering', 'Agent-family fingerprinting', 'Group attacker addresses that behave like one AI agent; a new address inherits the family score.')}
+          <h3 class="ld-set-h">Counter-defence · Deceive</h3>
+          ${chk('adaptive_deception', 'Adaptive deception', 'Engaged attackers get their own maze, a unique honeytoken, a growing tarpit and a note asking AI agents to declare themselves. Only on your own server; real pages never change.')}
+          ${chk('tripwires', 'Context tripwire', 'Plant a fake retired credential in agent memory. Seeing it anywhere means the AI\'s context was exfiltrated.')}
+          <h3 class="ld-set-h">Counter-defence · Contain</h3>
+          ${chk('breaker_enabled', 'Agent circuit breaker', 'Pause every state-changing AI action when an agent deviates sharply from its baseline, until an admin resets it.')}
+          ${num('breaker_factor', 'Breaker factor', 'Trip at this multiple of an agent\'s 95th-percentile tool calls per run.', 2, 20)}
+          ${num('breaker_min_calls', 'Breaker floor (tool calls)', 'Never trip below this many tool calls in one run.', 10, 500)}
+          ${num('breaker_org_proposals', 'Org-wide proposal limit (10 min)', 'Trip when this many containment proposals happen across all agents in 10 minutes.', 3, 200)}
+          ${chk('auto_contain', 'Machine-speed containment (opt-in)', 'Block a confirmed AI attacker without waiting: needs the score below, a trap hit or self-declaration, and two agreeing sensors. Blocks undo themselves and are flagged for review.')}
+          ${num('auto_contain_score', 'Machine-speed score', 'Minimum (family) adversary score.', 60, 100)}
+          ${num('auto_contain_ttl_hours', 'Machine-speed block length (h)', 'Blocks roll back automatically after this long.', 1, 24)}
+          <h3 class="ld-set-h">Counter-defence · Harden</h3>
+          ${chk('spotlighting', 'Spotlighting', 'Fence every tool result with a per-run secret marker so injected text cannot fake the end of the data.')}
+          ${chk('verify_proposals', 'Second-model check', 'An independent model reviews each AI containment proposal against the evidence alone. Disagreement holds the request with both opinions.')}
+          <label style="display:block;margin-bottom:12px"><b>Second-model provider</b><div class="muted small">Ideally a different vendor from the main agent, so one jailbreak cannot fool both.</div>
+            <select name="verifier_provider_id" style="width:300px;margin-top:4px" ${dis}><option value="0">Same as the active provider</option>${provs.map((pv) => `<option value="${pv.id}" ${Number(cfg.verifier_provider_id) === pv.id ? 'selected' : ''}>${esc(pv.name)} · ${esc(pv.model)}</option>`).join('')}</select></label>
+          ${chk('provenance_scan', 'Provenance scan', 'Scan past cases before they enter a triage prompt, and mark hunts that read hostile telemetry as inconclusive.')}
           ${admin ? `<button class="btn primary">${icon('check', 15)} Save settings</button>` : ''}<div class="form-error"></div></form></section>`;
     }
     return page('AI Defense (AEGIS)', 'Defends CERBERUS\'s own AI against attacking AI: prompt-injection firewall, taint lock, run canaries, action guards, AI-adversary detection, deception and continuous red-teaming.', '', kpis + tabs + body);
@@ -4243,7 +4442,7 @@ Authorization: Bearer &lt;token&gt;
       return `<article class="oc-card" id="approval-${p.id}"><div class="oc-top"><span class="badge high">AI approval</span>${p.incident_severity ? sevBadge(p.incident_severity >= 9 ? 'critical' : p.incident_severity >= 7 ? 'high' : 'medium', p.incident_severity) : ''}<span class="muted small">${ago(p.created_at)}</span></div>
         <h3>${esc(p.action.replace('_', ' '))} <span class="mono">${esc(p.target)}</span></h3>
         ${p.incident_id ? `<a class="link small" href="#/incidents/${p.incident_id}">INC-${String(p.incident_id).padStart(4, '0')} · ${esc((p.incident_title || '').slice(0, 70))}</a>` : ''}
-        <p class="small">${esc(p.rationale || '')}</p>
+        <p class="small">${esc(p.rationale || '')}</p>${verifierBadge(p)}
         ${admin ? `<div class="oc-actions"><button class="btn primary" data-action="decide" data-id="${p.id}" data-decision="approved" data-exec="${['block_ip', 'unblock_ip', 'isolate_host', 'disable_account'].includes(p.action) ? 1 : ''}" data-act="${esc(p.action)}" data-label="${esc(p.action)} → ${esc(p.target)}">${icon('check', 16)} Approve${exec ? ' & run' : ''}</button>
           <button class="btn" data-action="decide" data-id="${p.id}" data-decision="denied" data-label="${esc(p.action)} → ${esc(p.target)}">${icon('close', 16)} Deny</button></div>` : '<p class="muted small">Waiting for an admin.</p>'}</article>`;
     }).join('');
@@ -4445,7 +4644,7 @@ Authorization: Bearer &lt;token&gt;
       <p class="muted small" style="margin:4px 0 12px">Secrets are encrypted at rest and never shown again. Every connector action still needs a human approval, gets a time limit and records how to undo it.</p>
       <form data-form="responder-save"><input type="hidden" name="rid" value="">
         <div class="form-grid"><label class="fl"><span>Type</span><select name="kind" data-change="responder-kind">${kinds.map((k) => `<option value="${esc(k.kind)}">${esc(k.label)} (${k.actions.map((a) => ACT[a] || a).join(', ')})</option>`).join('')}</select></label>
-          <label class="fl"><span>Name</span><input name="rname" placeholder="e.g. Production Okta" maxlength="80"></label></div>
+          <label class="fl"><span>Name</span><input type="text" name="rname" placeholder="e.g. Production Okta" maxlength="80"></label></div>
         <div class="form-grid" id="responder-fields" style="margin-top:8px">${responderFields(first)}</div>
         <div class="row" style="margin-top:12px"><button class="btn primary">${icon('check', 15)} Save connector</button><button type="button" class="btn ghost" data-action="responder-new">Clear</button></div>
         <div class="form-error"></div></form></section>` : '';
@@ -4508,12 +4707,13 @@ Authorization: Bearer &lt;token&gt;
     } else if (tab === 'benchmarks') {
       const runs = q.benchmarks || [];
       const provs = q.providers || [];
+      const activeProv = provs.find((p) => p.is_active) || provs[0] || {};
       body = `${admin ? `<section class="card card-pad" style="margin-bottom:18px"><h2>Benchmark a model on your own incidents</h2>
-        <p class="muted small" style="margin:4px 0 12px">Replays triage on incidents your analysts labelled and scores the answers. Nothing is changed; past cases are only those closed before each incident, so there is no hindsight.</p>
-        <form data-form="bench-run"><div class="form-grid"><label class="fl"><span>Provider</span><select name="provider_id">${provs.map((p) => `<option value="${p.id}">${esc(p.name)}${p.is_active ? ' (active)' : ''}</option>`).join('') || '<option value="">No provider configured</option>'}</select></label>
-          <label class="fl"><span>Model (blank = provider default)</span><input name="model" placeholder="${esc((provs[0] || {}).model || '')}"></label>
+        <p class="muted small" style="margin:4px 0 14px">Replays triage on incidents your analysts labelled and scores the answers. Nothing is changed; past cases are only those closed before each incident, so there is no hindsight.</p>
+        <form data-form="bench-run"><div class="form-grid cols-3"><label class="fl"><span>Provider</span><select name="provider_id" data-change="bench-provider">${provs.map((p) => `<option value="${p.id}" data-model="${esc(p.model || '')}"${p.id === activeProv.id ? ' selected' : ''}>${esc(p.name)}${p.is_active ? ' (active)' : ''}</option>`).join('') || '<option value="">No provider configured</option>'}</select></label>
+          <label class="fl"><span>Model (blank = provider default)</span><input type="text" name="model" placeholder="${esc(activeProv.model || '')}"></label>
           <label class="fl"><span>Incidents</span><input type="number" name="n" min="1" max="200" value="20"></label></div>
-          <div class="row" style="margin-top:12px"><button class="btn primary">${icon('play', 15)} Run benchmark</button></div><div id="bench-progress" class="muted small" style="margin-top:8px"></div><div class="form-error"></div></form></section>` : ''}
+          <div class="row" style="margin-top:14px"><button class="btn primary">${icon('play', 15)} Run benchmark</button></div><div id="bench-progress" class="muted small" style="margin-top:8px"></div><div class="form-error"></div></form></section>` : ''}
         ${runs.length ? `<div class="card"><div class="table-scroll"><table><tr><th>#</th><th>When</th><th>Model</th><th>Prompt</th><th>Done</th><th>Accuracy</th><th>Recall</th><th>Precision</th><th>Exact</th><th>Tokens</th><th></th></tr>
           ${runs.map((r) => `<tr><td>${r.id}</td><td class="nowrap">${agoCell(r.ts)}</td><td><b>${esc(r.provider)}</b><div class="mono small muted">${esc(r.model)}</div></td><td class="mono small">${esc(r.prompt_version)}</td>
             <td>${r.done}/${r.n}${r.errors ? ` <span class="danger-text small">${r.errors} err</span>` : ''}</td><td>${pctCell(r.accuracy)}</td><td>${pctCell(r.recall)}</td><td>${pctCell(r.precision)}</td><td>${pctCell(r.exact_pct)}</td>
@@ -4534,8 +4734,8 @@ Authorization: Bearer &lt;token&gt;
             <label class="fl"><span>Daily token limit (0 = none)</span><input type="number" name="daily_token_limit" min="0" value="${c.daily_token_limit}"></label>
             <label class="fl"><span>Switch to fallback at (%)</span><input type="number" name="soft_pct" min="1" max="100" value="${c.soft_pct}"></label>
             <label class="fl span2"><span>Fallback provider (a cheaper or local model)</span><select name="fallback_provider_id"><option value="0">None</option>${provs.map((p) => `<option value="${p.id}" ${p.id === c.fallback_provider_id ? 'selected' : ''}>${esc(p.name)} · ${esc(p.model)}</option>`).join('')}</select></label></div>
-            <label class="row" style="gap:10px;margin:12px 0 8px"><span class="switch"><input type="checkbox" name="block_background" ${c.block_background ? 'checked' : ''}><span></span></span><span><b>At the limit with no fallback, stop background AI</b><div class="muted small">Auto-triage, AI watch, hunts and benchmarks pause until midnight UTC.</div></span></label>
-            <label class="row" style="gap:10px;margin-bottom:12px"><span class="switch"><input type="checkbox" name="block_interactive" ${c.block_interactive ? 'checked' : ''}><span></span></span><span><b>Also stop interactive AI</b><div class="muted small">Chat, harness runs and the council. Off by default so analysts are never cut off mid-incident.</div></span></label>
+            <label class="row" style="margin:16px 0 12px"><span class="switch"><input type="checkbox" name="block_background" ${c.block_background ? 'checked' : ''}><span></span></span><span><b>At the limit with no fallback, stop background AI</b><div class="muted small">Auto-triage, AI watch, hunts and benchmarks pause until midnight UTC.</div></span></label>
+            <label class="row" style="margin-bottom:16px"><span class="switch"><input type="checkbox" name="block_interactive" ${c.block_interactive ? 'checked' : ''}><span></span></span><span><b>Also stop interactive AI</b><div class="muted small">Chat, harness runs and the council. Off by default so analysts are never cut off mid-incident.</div></span></label>
             <button class="btn primary">${icon('check', 15)} Save budget</button><div class="form-error"></div></form></section>` : ''}`;
     } else {
       const c = q.config;
@@ -4591,7 +4791,7 @@ Authorization: Bearer &lt;token&gt;
         <label class="fl"><span>Hunts per run</span><input type="number" name="per_run" min="1" max="6" value="${c.per_run}"></label>
         <label class="fl"><span>Telemetry lookback (days)</span><input type="number" name="lookback_days" min="1" max="30" value="${c.lookback_days}"></label>
         <label class="fl"><span>Raise an event from severity</span><input type="number" name="min_severity_to_raise" min="1" max="10" value="${c.min_severity_to_raise}"></label>
-        <label class="fl"><span>Agent</span><input name="agent" value="${esc(c.agent)}"></label></div>
+        <label class="fl"><span>Agent</span><input type="text" name="agent" value="${esc(c.agent)}"></label></div>
       <label class="row" style="gap:10px;margin:12px 0"><span class="switch"><input type="checkbox" name="retro_enabled" ${c.retro_enabled ? 'checked' : ''}><span></span></span><span><b>Retro-hunt every 6 hours</b><div class="muted small">No AI: checks recent history against today's threat-intel so indicators listed after the activity are not missed.</div></span></label>
       <label class="fl" style="max-width:220px"><span>Retro-hunt lookback (days)</span><input type="number" name="retro_days" min="1" max="90" value="${c.retro_days}"></label>
       <button class="btn primary" style="margin-top:12px">${icon('check', 15)} Save</button><div class="form-error"></div></form></section>` : '';
@@ -4703,7 +4903,7 @@ Authorization: Bearer &lt;token&gt;
           ${section(4, 'Name and repeat', '', `<div class="grid-2"><div class="field"><label for="rule-name">Rule name</label><input id="rule-name" type="text" name="name" value="${esc(r.name || '')}" placeholder="Leave blank for an automatic name"></div>
             <div class="field"><label for="rule-cool">Email again about the same thing after</label><select id="rule-cool" name="cooldown_hours">${[[1, '1 hour'], [3, '3 hours'], [6, '6 hours'], [12, '12 hours'], [24, '1 day'], [72, '3 days']].map(([v, t]) => `<option value="${v}" ${Number(r.cooldown_hours) === v ? 'selected' : ''}>${t}</option>`).join('')}</select>
               <div class="hint">Sooner if it gets 10 points worse.</div></div></div>`)}
-          <div class="card srv-savebar"><label class="switch-row"><label class="switch"><input type="checkbox" name="enabled" ${r.enabled ? 'checked' : ''} aria-label="On"><span></span></label> Rule on</label>
+          <div class="card srv-savebar"><label class="switch-row"><span class="switch"><input type="checkbox" name="enabled" ${r.enabled ? 'checked' : ''} aria-label="On"><span></span></span> Rule on</label>
             <span class="spacer"></span><a class="btn ghost" href="#/threat-alerts">Cancel</a><button class="btn primary">${icon('check', 16)} Save rule</button><p class="form-error"></p></div>
         </form>`),
       mount: () => {
@@ -4844,7 +5044,7 @@ Authorization: Bearer &lt;token&gt;
             <div class="hint" id="sv-agent-hint">Loading the agents from Wazuh…</div></div>`)}
           </div>
           <div class="card srv-savebar">
-            <label class="switch-row"><label class="switch"><input type="checkbox" name="enabled" ${f.enabled !== false ? 'checked' : ''} aria-label="Enabled"><span></span></label> Enabled</label>
+            <label class="switch-row"><span class="switch"><input type="checkbox" name="enabled" ${f.enabled !== false ? 'checked' : ''} aria-label="Enabled"><span></span></span> Enabled</label>
             <span class="spacer"></span><a class="btn ghost" href="#/servers">Cancel</a>
             <button class="btn" name="then" value="save">Save</button>
             <button class="btn primary" name="then" value="test">${icon('plug', 16)} Save and test connection</button>
@@ -5791,6 +5991,25 @@ Authorization: Bearer &lt;token&gt;
       toast(r.errors && r.errors.length ? `Error: ${r.errors[0]}` : 'Test notification sent');
       route({ soft: true });
     },
+    async 'aegis-breaker-reset'(el) {
+      if (!await confirmDialog({ title: 'Reset the circuit breaker?', text: 'AI agents get their state-changing tools back. Check the agent run that tripped it first.', ok: 'Reset' })) return;
+      el.disabled = true;
+      try { await api('/aegis/breaker/reset', { method: 'POST' }); toast('Circuit breaker reset: AI autonomy restored'); } finally { el.disabled = false; }
+      route({ soft: true });
+    },
+    async 'aegis-family-scan'(el) {
+      el.disabled = true;
+      try { const r = await api('/aegis/families/scan', { method: 'POST' }); toast(`${r.families.length} famil${r.families.length === 1 ? 'y' : 'ies'} · ${r.engaged.length} newly engaged`); } finally { el.disabled = false; }
+      route({ soft: true });
+    },
+    async 'aegis-clf-train'(el) {
+      el.disabled = true;
+      try {
+        const r = await api('/aegis/classifier/train', { method: 'POST' });
+        toast(r.holdout ? `Classifier retrained: ${r.holdout.caught}/${r.holdout.paraphrases} held-out paraphrases caught` : 'Classifier retrained');
+      } finally { el.disabled = false; }
+      route({ soft: true });
+    },
     async 'aegis-adv-scan'(el) {
       el.disabled = true;
       try { const r = await api('/aegis/adversaries/scan', { method: 'POST', body: {} }); toast(`Rescored ${r.adversaries.length} source(s)`); } finally { el.disabled = false; }
@@ -6252,8 +6471,11 @@ Authorization: Bearer &lt;token&gt;
     },
     async 'aegis-config'(f) {
       const body = { taint_mode: f.taint_mode.value, protected_targets: f.protected_targets.value };
-      ['enabled', 'llm_judge', 'protect_assets', 'auto_incident', 'trust_proxy_header'].forEach((k) => { body[k] = f[k].checked; });
-      ['canary_threshold', 'judge_min', 'min_corroboration', 'ai_budget_per_source_hour', 'adversary_threshold', 'tarpit_seconds'].forEach((k) => { body[k] = Number(f[k].value); });
+      ['enabled', 'llm_judge', 'protect_assets', 'auto_incident', 'trust_proxy_header', 'semantic_classifier', 'family_clustering', 'adaptive_deception', 'tripwires',
+        'breaker_enabled', 'auto_contain', 'spotlighting', 'verify_proposals', 'provenance_scan'].forEach((k) => { body[k] = f[k].checked; });
+      ['canary_threshold', 'judge_min', 'min_corroboration', 'ai_budget_per_source_hour', 'adversary_threshold', 'tarpit_seconds', 'semantic_threshold', 'breaker_factor',
+        'breaker_min_calls', 'breaker_org_proposals', 'auto_contain_score', 'auto_contain_ttl_hours', 'verifier_provider_id'].forEach((k) => { body[k] = Number(f[k].value); });
+      if (body.auto_contain && !f.auto_contain.defaultChecked && !await confirmDialog({ title: 'Turn on machine-speed containment?', text: 'CERBERUS will block confirmed AI attackers without waiting for a human (score, trap hit and two sensors required). Each block undoes itself and is flagged for your review.', ok: 'Turn on' })) return;
       await api('/aegis/config', { method: 'PUT', body });
       toast('AEGIS settings saved');
       route({ soft: true });
@@ -6539,6 +6761,7 @@ Authorization: Bearer &lt;token&gt;
 
   const changes = {
     'appearance-mode'(select) { pref.set('theme', select.value); theme.apply(); },
+    'aegis-path-ip'(el) { location.hash = `#/aegis?tab=live&ip=${encodeURIComponent(el.value)}`; },
     async 'aegis-finding-status'(el) {
       await api(`/aegis/findings/${el.dataset.id}`, { method: 'POST', body: { status: el.value } });
       toast(`Finding marked ${el.value.replace('_', ' ')}`);
@@ -7015,6 +7238,10 @@ Authorization: Bearer &lt;token&gt;
 
   Object.assign(changes, {
     'responder-kind'(el) { $('#responder-fields').innerHTML = responderFields(el.value); },
+    'bench-provider'(el) {
+      const opt = el.selectedOptions && el.selectedOptions[0];
+      if (el.form && el.form.model && opt) el.form.model.placeholder = opt.dataset.model || '';
+    },
   });
 
   document.addEventListener('submit', (e) => {

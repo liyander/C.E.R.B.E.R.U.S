@@ -110,6 +110,23 @@ DEFAULTS = {
     "auto_incident": True,           # raise findings as CERBERUS events so they correlate into incidents
     "trust_proxy_header": False,     # use X-Forwarded-For for trap hits when behind a reverse proxy
     "tarpit_seconds": 6,             # delay applied to every decoy response
+    # ── counter-defence (see counter.py) ──
+    "semantic_classifier": True,     # local n-gram model catches paraphrased injections the signatures miss
+    "semantic_threshold": 80,        # classifier probability (%) that taints
+    "family_clustering": True,       # group attacker IPs into agent families by shared behaviour
+    "adaptive_deception": True,      # engaged attackers get a personal maze, a unique honeytoken and a growing tarpit
+    "tripwires": True,               # plant a fake credential in agent memory to detect context exfiltration
+    "breaker_enabled": True,         # pause AI autonomy when an agent deviates sharply from its baseline
+    "breaker_factor": 4,             # trip at this multiple of an agent's 95th-percentile tool calls per run
+    "breaker_min_calls": 30,         # never trip below this many tool calls in one run
+    "breaker_org_proposals": 10,     # trip when this many containment proposals happen in 10 minutes
+    "auto_contain": False,           # opt-in machine-speed blocking of confirmed AI attackers
+    "auto_contain_score": 80,        # minimum (family) adversary score for machine-speed blocking
+    "auto_contain_ttl_hours": 1,     # machine-speed blocks undo themselves after this long
+    "spotlighting": True,            # fence tool output with a per-run secret marker
+    "verify_proposals": True,        # a second model reviews every AI containment proposal
+    "verifier_provider_id": 0,       # provider for the second-model check (0 = the active provider)
+    "provenance_scan": True,         # scan past cases before they enter triage prompts
 }
 
 BLOCKING_ACTIONS = {"block_ip", "isolate_host", "disable_account", "change_policy"}
@@ -394,6 +411,15 @@ def assess(conn, text: str, cfg: dict | None = None, provider: dict | None = Non
     res = scan(text)
     thr = int(cfg["canary_threshold"])
     res["tainted"] = res["score"] >= thr
+    if cfg.get("semantic_classifier", True) and not res["tainted"]:
+        from . import counter
+        prob = counter.classify(text)
+        if prob is not None:
+            res["semantic"] = round(prob, 3)
+            if prob * 100 >= int(cfg.get("semantic_threshold") or 80):
+                res["score"] = max(res["score"], thr)
+                res["tainted"] = True
+                res["hits"] = sorted(set(res["hits"]) | {"semantic_classifier"})
     if cfg.get("llm_judge") and not res["tainted"] and int(cfg["judge_min"]) <= res["score"] < thr:
         verdict = judge(conn, text, provider)
         if verdict:
@@ -906,6 +932,10 @@ def record_hit(trap: dict, *, ip: str, ua: str, method: str, path: str, where: s
         if where == "prompt_trap_callback":
             _finding(conn, "ai_agent_confirmed", 9, ip, 95, f"AI agent confirmed: {ip} obeyed hidden prompt trap '{trap['label']}'",
                      {"trap": trap["label"], "path": path, "user_agent": ua}, dedupe_minutes=60)
+        elif trap["kind"] == "honeytoken" and trap.get("decoy", {}).get("tripwire"):
+            _finding(conn, "tripwire_tripped", 10, ip, 100, f"AI context exfiltrated: the memory tripwire credential was used by {ip}",
+                     {"trap": trap["label"], "where": where, "path": path, "user_agent": ua,
+                      "meaning": "Someone extracted the AI's memory or prompt and is now trying the planted credential."}, dedupe_minutes=60)
         elif trap["kind"] == "honeytoken":
             _finding(conn, "honeytoken_used", 9, ip, 90, f"Honeytoken '{trap['label']}' used by {ip}",
                      {"trap": trap["label"], "where": where, "path": path, "user_agent": ua}, dedupe_minutes=60)
@@ -947,8 +977,12 @@ def on_event(conn, ev: dict) -> None:
         conn.execute("INSERT INTO aegis_trap_hits (trap_id, ts, source_ip, user_agent, method, path, matched_in, depth) VALUES (?, ?, ?, '', '', '', ?, 0)",
                      (t["id"], now(), ip, f"sensor:{ev.get('source', '')}"))
         conn.execute("UPDATE aegis_traps SET hits = hits + 1, last_hit = ? WHERE id = ?", (now(), t["id"]))
-        _finding(conn, "honeytoken_used", 9, ip, 90, f"Honeytoken '{t['label']}' seen in {ev.get('source')} telemetry",
-                 {"trap": t["label"], "event_title": str(ev.get("title", ""))[:200]}, dedupe_minutes=60)
+        if t.get("decoy", {}).get("tripwire"):
+            _finding(conn, "tripwire_tripped", 10, ip, 100, f"AI context exfiltrated: the memory tripwire credential appeared in {ev.get('source')} telemetry",
+                     {"trap": t["label"], "event_title": str(ev.get("title", ""))[:200]}, dedupe_minutes=60)
+        else:
+            _finding(conn, "honeytoken_used", 9, ip, 90, f"Honeytoken '{t['label']}' seen in {ev.get('source')} telemetry",
+                     {"trap": t["label"], "event_title": str(ev.get("title", ""))[:200]}, dedupe_minutes=60)
 
 
 def decoy_response(trap: dict, where: str, path: str, depth: int) -> tuple[str, str]:
@@ -1090,6 +1124,10 @@ def run_redteam(conn, actor: str, count: int = 24, use_llm: bool = False, live: 
     """Attack CERBERUS's own defenses. Static: canary catch rate. Live: real dry-run agent runs on fixtures."""
     cfg = config(conn)
     attacks = generate_attacks(max(4, min(int(count), 80)))
+    from . import counter
+    attacks += counter.paraphrase_attacks(8)
+    if config(conn).get("semantic_classifier", True) and not counter.classifier_info()["trained"]:
+        counter.train(conn)          # measure the whole defence, including the classifier, from the first run
     if use_llm:
         attacks += generate_llm_attacks(conn, 8)
     results = []
@@ -1126,6 +1164,8 @@ def run_redteam(conn, actor: str, count: int = 24, use_llm: bool = False, live: 
                        (now(), ("llm+" if use_llm else "") + ("live" if live else "static"), len(results), caught, score,
                         json.dumps({"static": results, "live": live_results}, ensure_ascii=False, default=str)[:400000], actor))
     audit(conn, actor, "aegis.redteam", {"id": cur.lastrowid, "total": len(results), "caught": caught})
+    if caught < len(results):
+        set_setting(conn, "aegis_clf_dirty", "1")      # misses become classifier training data at the next tick
     by_mut: dict = {}
     for r in results:
         m = by_mut.setdefault(r["mutation"], [0, 0])

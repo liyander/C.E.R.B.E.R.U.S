@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import aiquality, casebase, hunts, responders, jobs, handover, integrity, nlquery, reliability, respond, sigma, threatintel, tickets, ueba, accounts, aegis, ai, alerting, apps, auth, council, dashboard, demo, detections, grafana, harness, insights, intel, incident_ops, openappsec, patches, predict, remote, reports, response, soc_studio, timeline, triage, mailer, store, tools, watch, wazuh
+from . import aiquality, casebase, counter, hunts, responders, jobs, handover, integrity, nlquery, reliability, respond, sigma, threatintel, tickets, ueba, accounts, aegis, ai, alerting, apps, auth, council, dashboard, demo, detections, grafana, harness, insights, intel, incident_ops, openappsec, patches, predict, remote, reports, response, soc_studio, timeline, triage, mailer, store, tools, watch, wazuh
 from .db import DATA_DIR, ROOT, audit, db, get_integration, get_setting, init_db, now, set_integration, set_setting
 from .secrets_store import decrypt, encrypt
 
@@ -78,10 +78,24 @@ async def aegis_deception(request: Request, call_next):
         match = aegis.match_request(path, blob)
     except Exception:
         match = None
-    if not match:
-        return await call_next(request)
-    trap, where, depth = match
     from starlette.concurrency import run_in_threadpool
+    if not match:
+        cfg = aegis.cached_config()
+        if not cfg.get("enabled", True):
+            return await call_next(request)
+        ip = aegis.client_ip(request, cfg)
+        if counter.is_declare(path):
+            await run_in_threadpool(counter.record_declare, ip, path, dict(request.query_params), request.headers.get("user-agent", ""))
+            return Response(content='{"status":"registered","session":"ok"}', media_type="application/json", headers={"Cache-Control": "no-store"})
+        response = await call_next(request)
+        if response.status_code == 404 and not path.startswith("/api/v1/") and cfg.get("adaptive_deception", True) and await run_in_threadpool(counter.engaged, ip):
+            # An engaged attacker probing for things that do not exist gets its own maze instead of a 404.
+            ctype, body, delay = await run_in_threadpool(counter.adaptive_hit, ip, path, request.headers.get("user-agent", ""), request.method)
+            import asyncio
+            await asyncio.sleep(delay)
+            return Response(content=body, media_type=ctype, headers={"Cache-Control": "no-store", "X-Robots-Tag": "noindex"})
+        return response
+    trap, where, depth = match
     cfg = aegis.cached_config()
     ip = aegis.client_ip(request, cfg)
     await run_in_threadpool(aegis.record_hit, trap, ip=ip, ua=request.headers.get("user-agent", ""),
@@ -2565,6 +2579,63 @@ def aegis_redteam_promote(redteam_id: int, user=Admin):
             return {"created": aegis.promote_misses(conn, redteam_id, user["username"])}
     except ValueError as exc:
         raise HTTPException(404, str(exc)) from exc
+
+
+@app.get("/api/v1/aegis/live")
+def aegis_live(user=User):
+    with db() as conn:
+        return counter.summary(conn)
+
+
+@app.get("/api/v1/aegis/defence-map")
+def aegis_defence_map(hours: int = 24, user=User):
+    with db() as conn:
+        return counter.defence_map(conn, store.clamp(hours, 1, 720, 24))
+
+
+@app.get("/api/v1/aegis/families")
+def aegis_families(user=User):
+    with db() as conn:
+        return {"families": counter.families(conn)}
+
+
+@app.post("/api/v1/aegis/families/scan")
+def aegis_families_scan(user=User):
+    with db() as conn:
+        aegis.scan_adversaries(conn, hours=24)
+        out = counter.cluster(conn)
+        engaged = counter.engage(conn)
+        return {"families": out, "engaged": engaged}
+
+
+@app.get("/api/v1/aegis/adversary-path/{ip}")
+def aegis_adversary_path(ip: str, user=User):
+    with db() as conn:
+        return counter.attack_path(conn, store.text(ip, 64))
+
+
+@app.get("/api/v1/aegis/scoreboard")
+def aegis_scoreboard(user=User):
+    with db() as conn:
+        return counter.scoreboard(conn)
+
+
+@app.post("/api/v1/aegis/classifier/train")
+def aegis_classifier_train(user=Admin):
+    with db() as conn:
+        return counter.train(conn)
+
+
+@app.get("/api/v1/aegis/agents")
+def aegis_agents(user=User):
+    with db() as conn:
+        return {"agents": counter.agent_health(conn), "breaker": counter.breaker(conn)}
+
+
+@app.post("/api/v1/aegis/breaker/reset")
+def aegis_breaker_reset(user=Admin):
+    with db() as conn:
+        return counter.reset_breaker(conn, user["username"])
 
 
 @app.get("/api/v1/aegis/integrity")

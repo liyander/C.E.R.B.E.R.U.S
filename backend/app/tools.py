@@ -5,6 +5,7 @@ nothing in this registry executes a response action - the model can only
 queue a proposal for a human Enforcer.
 """
 import json
+import re
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -375,19 +376,29 @@ def _propose(conn, a, actor):
     if dupe:
         return {"approval_id": dupe["id"], "status": "pending", "note": "identical request already pending"}
     expires = iso(datetime.now(timezone.utc) + timedelta(hours=APPROVAL_TTL_HOURS))
+    from . import counter
+    rationale = store.text(a.get("rationale"), 2000)
+    review = counter.verify_proposal(conn, incident_id, action, target, rationale)
+    if review.get("verdict") == "disagree":
+        rationale = f"[AEGIS HOLD: a second model reviewing only the evidence disagrees: {review.get('reason', '')}] " + rationale
+        aegis._finding(conn, "verifier_disagreed", 7, target if re.fullmatch(r"[\d.:a-fA-F]+", target) else "", 75,
+                       f"Second model disagrees with an AI proposal to {action} {target}", {"incident_id": incident_id, "review": review,
+                                                                                            "rationale": rationale[:600]})
     cur = conn.execute(
-        "INSERT INTO approvals (incident_id, action, target, rationale, requested_by, created_at, expires_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (incident_id, action, target, store.text(a.get("rationale"), 2000), f"ai (asked by {actor})",
-         now(), expires))
+        "INSERT INTO approvals (incident_id, action, target, rationale, requested_by, created_at, expires_at, aegis_review) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (incident_id, action, target, rationale[:2000], f"ai (asked by {actor})",
+         now(), expires, json.dumps(review)))
     try:
         from . import respond
         respond.chat_pending(conn, "approval", cur.lastrowid, f"AI requests: {action} {target}",
                              f"Incident INC-{int(incident_id):04d}\nRationale: {store.text(a.get('rationale'), 600)}\nRequested by the AI analyst for {actor}", 8)
     except Exception:  # noqa: BLE001
         pass
-    return {"approval_id": cur.lastrowid, "status": "pending",
-            "note": "Queued for Enforcer approval. Nothing has been executed."}
+    held = review.get("verdict") == "disagree"
+    return {"approval_id": cur.lastrowid, "status": "pending", "second_opinion": review.get("verdict"),
+            "note": ("Queued for approval but HELD: an independent reviewer model disagrees with the evidence. A human must decide."
+                     if held else "Queued for Enforcer approval. Nothing has been executed.")}
 
 
 def _ai_adversary(conn, a, actor):

@@ -386,7 +386,7 @@ def _loop() -> None:
     while True:
         time.sleep(POLL_SECONDS)
         from . import aegis, aiquality, alerting, hunts, backups, dashboard, detections, handover, harness, login_detection, patches, integrity, predict, reliability, reports, respond, sigma, threatintel, tickets, triage, ueba
-        for job in (backups.tick, wazuh.tick, detections.tick, login_detection.tick, predict.tick, triage.tick, alerting.tick, dashboard.tick, patches.tick, reports.tick, harness.tick_triggers, aegis.tick, reliability.tick, respond.tick, tickets.tick, sigma.tick, ueba.tick, threatintel.tick, integrity.tick, handover.tick, aiquality.tick, hunts.tick, _tick):
+        for job in (backups.tick, wazuh.tick, detections.tick, login_detection.tick, predict.tick, triage.tick, alerting.tick, dashboard.tick, patches.tick, reports.tick, harness.tick_triggers, aegis.tick, counter.tick, reliability.tick, respond.tick, tickets.tick, sigma.tick, ueba.tick, threatintel.tick, integrity.tick, handover.tick, aiquality.tick, hunts.tick, _tick):
             try:
                 job()
             except Exception:
