@@ -38,6 +38,16 @@ chmod +x deploy.sh
 ./deploy.sh
 ```
 
+`deploy.sh` runs the **pre-deploy self-check** (`python -m app.selfcheck`) on the new code against a throwaway copy of the live database before restarting the service, and rolls back automatically if any check fails. See [AI Quality & Reliability](AI-Quality-and-Reliability.md#pre-deploy-self-check).
+
+### Running the tests
+```bash
+cd backend
+pip install -r requirements.txt pytest
+CERBERUS_NO_SCHEDULER=1 python -m pytest -q
+```
+The suite needs no network and no AI provider. CI runs it on every push to `main` and every pull request.
+
 > **Security Note:** Binding to `0.0.0.0` serves plain HTTP. Always place CERBERUS behind a TLS reverse proxy (Nginx, Caddy, Traefik) or a secure tunnel (Cloudflare Tunnel / Tailscale) when exposing outside localhost.
 
 ---

@@ -21,6 +21,9 @@ Events sharing the same target asset and source IP within a correlation window a
   - **Merge / Split** related incidents, add analyst **Notes**, and monitor **MTTA / MTTR** metrics.
   - **Per-Incident Playbooks**: Ordered response checklists tailored to the incident type (SSH brute force, web attack, network scan, generic) with one-click proposed commands.
   - **AI Closure Report**: One-click generation of a structured *What happened / Impact / Root cause / What was done / Recommendation* summary saved directly into the incident notes.
+  - **Disposition on close**: Closing records a disposition (true positive, benign, false positive, noise, duplicate). This is the ground truth AI accuracy is measured against; see [AI Quality & Reliability](AI-Quality-and-Reliability.md).
+  - **Similar past cases**: Each incident shows the closest incidents your analysts already closed and how they ended.
+  - **Response**: Approved containments run with a time limit and one-click undo; see [Response Loop, Connectors & Ticketing](Response-Loop-and-Connectors.md).
 
 ## 3. Timeline (`#/timeline`)
 Unified chronological view of security events, detections, incident state changes, and response actions — searchable and filterable by host, IP, or severity.
@@ -38,3 +41,12 @@ Runs automatically every 5 minutes against Loki SSH sign-in logs:
 
 ## 6. Tag & Discuss (Global Evidence Tray)
 On **Events**, **Logs**, **Alerts**, and **Timeline**, click the **Tag** button on any rows of interest. The floating **Tag Tray** at the bottom lets you open a side drawer and ask the AI analyst to correlate all tagged items together.
+
+## 7. Plain-English Event Search
+On **Events**, type a question such as *"critical ssh events from 45.9.1.2 in the last 6 hours"*. CERBERUS turns it into the exact event filter (and a LogQL query when Loki is connected) and shows it to you **before** anything runs, so you can edit it. The AI is used when available and a deterministic parser covers common phrasing as a fallback. Whatever the AI returns is validated against an allow-list of fields and values, so it can only ever produce a read-only filter.
+
+## 8. Shift Handover (`#/handover`)
+A report of what happened, what is still open and what is waiting on a human, built from the database for the last 12 hours (always available). An optional AI pass adds a short narrative and the three things the incoming shift should do first. It can be posted to ChatOps automatically at configured shift-change hours (default 06:00 and 18:00 UTC).
+
+## 9. On-call (`#/oncall`)
+A phone-friendly page with pending AI approvals, server commands and urgent incidents as large cards with one-tap decisions. Chat approval links open it directly. See [Response Loop, Connectors & Ticketing](Response-Loop-and-Connectors.md#5-chat-approvals-and-on-call).

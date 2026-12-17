@@ -48,11 +48,25 @@ Five built-in least-privilege agent profiles (`harness_agents`), all customizabl
 4. **Dry-Run / Shadow Mode**: When enabled, intercepts any mutating/proposing tool (`propose_response_action`, `run_server_command`, `send_report_to_admins`, MCP write tools) and records a simulated `dry_run` guardrail step without touching production.
 5. **Citation Grounding Verifier**: Cross-checks every cited `INC-`, `EVT-`, IP, and hostname in the agent's final report against actual tool outputs to compute a `0–100%` grounding score.
 
+### AEGIS protections inside every run
+On top of the five layers, [AEGIS](AEGIS-AI-Defense.md) hooks into the run loop:
+- **Provenance step** at the start of each run: what is trusted (system prompt, pinned skills and memories) and what is not (every tool result).
+- **Spotlighting**: tool results are fenced with a secret per-run marker the model is told is the only valid end of the data.
+- **Injection scan + semantic classifier** on every tool result; a hostile result **taints** the run and locks its state-changing tools.
+- **Run canary**: a secret marker in the system prompt; if it appears in a tool call or reply, the call is blocked and redacted.
+- **Context tripwire**: a fake credential in global memory; passing it to a tool blocks the call and taints the run.
+- **Circuit breaker**: after each tool call the run is compared with the agent's baseline; a sharp deviation pauses AI autonomy organisation-wide.
+- **Second-model check** on every containment proposal before it reaches the approvals queue.
+
+See [AEGIS Counter-Defence](AEGIS-Counter-Defence.md) for details.
+
 ---
 
 ## 4. Resilience, Memory & External MCP Tools
 - **Persistent SOC Memory (`harness_memory`)**: Store institutional knowledge (internal reverse proxies, maintenance windows, confirmed false positives, asset owners) scoped by `global`, `asset`, `ip`, or `rule`. Automatically injected into matching runs.
 - **30-Second Tool Cache & Circuit Breakers**: Deduplicates identical telemetry calls and trips circuit breakers on flaky upstream sensors.
+- **Background Jobs & Auto-Resume**: Runs execute as background jobs that survive dropped connections; runs cut off by a restart or deploy resume from their last checkpoint automatically. See [AI Quality & Reliability](AI-Quality-and-Reliability.md#reliability).
+- **Memory Integrity**: Memory entries are scanned and pinned on save; poisoned or silently edited entries are quarantined and never reach prompts.
 - **Automatic Context Compaction**: Summarizes older tool outputs when token budgets grow large so long forensic runs never truncate mid-investigation.
 - **MCP Tool Servers (JSON-RPC 2.0)**: Dynamically discover and expose external tools (Velociraptor, Jira, Slack, VirusTotal, PagerDuty) behind CERBERUS's policy gate.
 

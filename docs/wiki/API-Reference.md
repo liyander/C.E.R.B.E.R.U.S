@@ -56,3 +56,34 @@ All endpoints require an authenticated CERBERUS session cookie (and admin role w
 | `GET` | `/api/v1/studio/ops` | Compliance scorecard (CIS/NIST/ISO), Model Leaderboard, 60s Provider Health, ChatOps & Council Schedules. |
 | `POST` / `DELETE` | `/api/v1/studio/chatops` & `/{wid}/test` | Manage and test Slack, Discord, or Microsoft Teams ChatOps webhooks *(admin)*. |
 | `POST` / `DELETE` | `/api/v1/studio/council-schedules` & `/{sid}/toggle` | Create, toggle, or delete scheduled autonomous Council briefings *(admin)*. |
+
+---
+
+## AEGIS Endpoints (AI Defense)
+
+| Method | Path | Description |
+| :--- | :--- | :--- |
+| `GET` | `/api/v1/aegis` | Summary: stats, config, findings, adversaries, traps, hits, red-team runs. |
+| `PUT` | `/api/v1/aegis/config` | Save AEGIS and counter-defence settings *(admin)*. |
+| `POST` | `/api/v1/aegis/scan` | Scan pasted text for prompt injection (`text`, optional `judge`). |
+| `POST` | `/api/v1/aegis/adversaries/scan` · `GET /adversaries/{ip}` | Rescore AI-adversary behaviour; one address's score and features. |
+| `POST` | `/api/v1/aegis/findings/{finding_id}` | Set a finding's status. |
+| `POST` / `PUT` / `DELETE` | `/api/v1/aegis/traps` & `/{trap_id}` | Deploy, toggle or delete traps and honeytokens *(admin)*. |
+| `POST` | `/api/v1/aegis/redteam` | Run the red team (`count`, `use_llm`, `live`). |
+| `POST` | `/api/v1/aegis/redteam/{redteam_id}/promote` | Turn misses into harness evals *(admin)*. |
+| `GET` / `POST` | `/api/v1/aegis/integrity` · `/verify` · `/approve` | Pins and audit chain; re-verify; re-approve a quarantined item *(admin)*. |
+
+Live defence and counter-defence endpoints (`/aegis/live`, `/defence-map`, `/families`, `/adversary-path/{ip}`, `/scoreboard`, `/classifier/train`, `/agents`, `/breaker/reset`) are listed in [AEGIS Counter-Defence](AEGIS-Counter-Defence.md#api).
+
+---
+
+## More Endpoint Groups
+
+| Area | Reference |
+| :--- | :--- |
+| Response loop, connectors, ticketing, on-call | [Response Loop, Connectors & Ticketing](Response-Loop-and-Connectors.md#api) |
+| Sigma/YARA, UEBA, threat-intel feeds, threat hunts | [Detection-as-Code, UEBA, Threat Intel & Hunts](Detection-as-Code-UEBA-Intel-and-Hunts.md#api) |
+| AI quality, token budget, similar cases, background jobs, auto-resume | [AI Quality & Reliability](AI-Quality-and-Reliability.md#api) |
+| Shift handover | `GET /api/v1/handover`, `POST /handover/narrate/stream` (**SSE**), `POST /handover/post`, `PUT /handover/config` |
+| Plain-English event search | `POST /api/v1/events/translate` (`question`, `use_ai`) |
+

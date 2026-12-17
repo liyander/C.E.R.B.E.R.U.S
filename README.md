@@ -5,6 +5,8 @@
 **Autonomous AI SOC Agent Harness, Multi-Agent Council & Security Operations Console.**
 CERBERUS pulls telemetry from the security tools you already run (**Wazuh**, **Grafana / Prometheus / Loki**, **open-appsec WAF**, **Snort IDS**), correlates it into incidents, and puts a full **AI SOC Agent Harness** and **Multi-Agent AI Council** on top: agents debate, divide work across diversified LLM providers/models with automatic fallbacks, run parallel **Swarms**, spawn **Subagents**, self-verify via **Agent-in-the-Loop Critics**, and propose responses — while a human approves anything that touches a machine. Everything the AI does is bounded, fenced, grounded, and audited.
 
+**AEGIS** defends that AI against attackers who use AI: injection firewall, taint locks, deception, agent-family fingerprinting, a local semantic classifier, an agent circuit breaker and a live defence map. Approved decisions run as **time-limited, undoable containments** through SSH or EDR/identity/cloud connectors, and AI accuracy is **measured** against your analysts' own case dispositions.
+
 Single Python process, no Node, Docker or database server required. The web UI is vanilla JavaScript served by the same process.
 
 ---
@@ -22,6 +24,11 @@ Complete platform documentation, how-to guides, architecture diagrams, and API r
 - [**AI SOC Agent Harness**](docs/wiki/AI-Harness.md) — Durable runs, SOC Skills (`SKILL.md`), 5-layer guardrails, Dry-Run shadow mode, SOC Memory, MCP Servers, Replay Evals, and A/B Model Arena.
 - [**AI SOC Council**](docs/wiki/AI-Council.md) — 6-seat deliberation chamber (including Devil's Advocate FP Skeptic), Orchestrator allocation, multi-model routing + fallbacks, live Interjection, and Weighted Consensus Voting.
 - [**Swarm, Subagents & Agent-in-Loop**](docs/wiki/Swarm-Subagents-and-Loops.md) — Parallel Swarms, Subagent delegation trees, and iterative Actor ↔ Critic loops.
+- [**AEGIS: AI Defense**](docs/wiki/AEGIS-AI-Defense.md) — Injection firewall, taint lock, run canaries, response guards, AI-adversary scoring, traps & honeytokens, Red vs Blue, and integrity pinning.
+- [**AEGIS Counter-Defence & Live Defence**](docs/wiki/AEGIS-Counter-Defence.md) — Agent families, semantic classifier, adaptive deception, memory tripwire, circuit breaker, machine-speed containment, spotlighting, second-model check, provenance, and the live visuals.
+- [**Response Loop, Connectors & Ticketing**](docs/wiki/Response-Loop-and-Connectors.md) — Approve-and-run, self-undoing containments, CrowdStrike/Defender/Entra/Okta/AWS, learned playbooks, chat approvals, On-call, two-way tickets.
+- [**Detection-as-Code, UEBA, Threat Intel & Hunts**](docs/wiki/Detection-as-Code-UEBA-Intel-and-Hunts.md) — Sigma & YARA-lite with backtesting, behaviour baselines, threat-intel feeds, retro-hunt and AI hunts.
+- [**AI Quality & Reliability**](docs/wiki/AI-Quality-and-Reliability.md) — Dispositions, accuracy metrics, drift, benchmarks, similar cases, token budget, background jobs, auto-resume, self-check and tests.
 - [**Integrations, Alerting & Admin**](docs/wiki/Integrations-Alerting-and-Admin.md) — AI Providers, Wazuh/Grafana/WAF/Snort/Webhook setup, Threat Alerts, Scheduled PDF Reports, Users/Roles, and Audit Log.
 - [**Security Model & Architecture**](docs/wiki/Security-Model-and-Architecture.md) — Single-process FastAPI + SQLite WAL architecture, Fernet encryption, and module map.
 - [**API & SSE Reference**](docs/wiki/API-Reference.md) — Complete REST and Server-Sent Events (SSE) endpoint documentation.
@@ -32,6 +39,10 @@ Complete platform documentation, how-to guides, architecture diagrams, and API r
 
 - [AI SOC Agent Harness](#ai-soc-agent-harness)
 - [AI SOC Council](#ai-soc-council)
+- [AEGIS: AI Defense](#aegis-ai-defense)
+- [Response loop](#response-loop)
+- [Detection-as-code, UEBA & threat hunting](#detection-as-code-ueba--threat-hunting)
+- [AI quality & reliability](#ai-quality--reliability)
 - [Visual Showcase](#visual-showcase)
 - [What it does](#what-it-does)
 - [Feature tour](#feature-tour)
@@ -75,6 +86,63 @@ The **AI SOC Council** (`#/council`) brings multi-agent debate and consensus to 
 - **Full Harness Power + Weighted Consensus**: Every subtask executes through the AI Harness (with optional **Swarm Fan-Out**, **Subagents**, **Agent-in-Loop Critic**, and **Dry-Run**), followed by **Weighted Consensus Voting** (`TRUE_POSITIVE` / `FALSE_POSITIVE` / `NEEDS_ESCALATION` / `BENIGN_ACTIVITY`), **Automatic IOC & MITRE ATT&CK Extraction**, 1-click **Promote to Incident**, **Evidence Pack (`.md`) Export**, and **Save to SOC Memory**.
 
 ![AI Council Multi-Agent Deliberation](docs/images/council-deliberation.jpg)
+
+---
+
+## AEGIS: AI Defense
+
+**AI Defense** (`#/aegis`) protects CERBERUS's own agents from attacker-controlled AI and from instructions planted in telemetry ([details](docs/wiki/AEGIS-AI-Defense.md)):
+
+- **Injection firewall**: de-obfuscates base64, URL, hex, HTML entities, homoglyphs, leetspeak, zero-width and split fields, then scores against multilingual signatures, with an optional LLM judge.
+- **Taint lock & run canary**: a run that reads hostile text loses every state-changing tool; a secret per-run marker that leaks into a tool call or reply is blocked and redacted.
+- **Response guards**: the AI may never target your own assets or protected targets, and needs two independent sensors before proposing a block.
+- **AI-adversary scoring & deception**: behavioural scoring of autonomous attack agents, prompt traps, honey paths, an endless labyrinth, honeytokens and a tarpit.
+- **Red vs Blue**: a mutation engine attacks the defences continuously; misses become permanent regression evals.
+- **Integrity**: MCP tools, skills and memories are hashed and quarantined on poisoning or silent change; the audit log is an HMAC chain.
+
+**Counter-defence** ([details](docs/wiki/AEGIS-Counter-Defence.md)) makes attacking with AI cost more than it gains:
+
+| Ring | Upgrade |
+| :--- | :--- |
+| Detect | **Agent-family fingerprinting** (one agent behind many IPs keeps one reputation) · **semantic injection classifier** (local model for paraphrased injections; misses retrain it) |
+| Deceive | **Adaptive deception** (per-attacker maze, honeytoken and growing tarpit, plus a request for the agent to declare itself) · **memory tripwire** (a fake credential in agent memory reveals context exfiltration) |
+| Contain | **Agent circuit breaker** (a runaway agent pauses AI autonomy until an admin resets it) · **machine-speed containment** (opt-in, trap hit + two sensors, auto-rollback) |
+| Harden | **Spotlighting** (secret per-run fence markers) + **second-model check** on every containment proposal · **provenance scan** (hostile past cases never reach prompts; tainted hunts are "inconclusive") |
+
+The **Live defence** tab shows it all: a defence map of attacks stopped per ring, adversary campaign graphs, per-attacker attack paths, a red-vs-blue scoreboard per technique, and each agent's tool use against its circuit-breaker band. Every countermeasure runs on CERBERUS's own assets and decoys; nothing reaches out to attacker systems.
+
+---
+
+## Response loop
+
+Approving an AI proposal can now carry it out ([details](docs/wiki/Response-Loop-and-Connectors.md)):
+
+- **Approve & run** through an SSH server or a **connector**: CrowdStrike Falcon and Microsoft Defender (isolate host), Microsoft Entra ID and Okta (disable account), AWS (network-ACL block, EC2 quarantine).
+- **Self-undoing containments**: every action has a time limit and rolls back, asks for review or stays on expiry; one-click undo and extend.
+- **Learned playbooks** drafted from resolved incidents, run as approval chains.
+- **Chat approvals** to Slack/Discord/Teams with links to a phone-friendly **On-call** page, and **two-way Jira / ServiceNow / GitHub** ticket sync.
+
+---
+
+## Detection-as-code, UEBA & threat hunting
+
+([details](docs/wiki/Detection-as-Code-UEBA-Intel-and-Hunts.md))
+
+- **Sigma & YARA-lite rules** that run every minute: import, backtest, field mapping, AI adaptation, and aggregations (`count() by … > N` over a timeframe, firing once per window).
+- **UEBA**: unusual login hours, new country, impossible travel, brute force followed by success, volume spikes, new behaviour.
+- **Threat-intel feeds** matched on ingest: abuse.ch, Spamhaus, Emerging Threats, CINS, blocklist.de, plus OTX and MISP with a key.
+- **Threat hunts**: a retro-hunt that checks past traffic against today's indicators, and scheduled AI hunts on ATT&CK gaps and fresh UEBA/intel signals that only raise events when they find evidence.
+
+---
+
+## AI quality & reliability
+
+([details](docs/wiki/AI-Quality-and-Reliability.md))
+
+- **Measured AI**: analysts record a disposition on close; CERBERUS reports accuracy, precision, recall, a confusion matrix, calibration, misses that matter, drift alerts and per-model breakdowns, and benchmarks any model on your own labelled incidents.
+- **Similar past cases** retrieved for every incident and fed into triage.
+- **Daily token budget** with a fallback provider at the soft limit.
+- **Reliability**: long AI work runs as background jobs that survive dropped connections; runs cut off by a restart resume from their checkpoint; a watchdog clears stuck runs; `deploy.sh` runs a pre-deploy self-check and rolls back on failure; a pytest suite and CI cover the platform.
 
 ---
 
@@ -140,8 +208,9 @@ The **AI SOC Council** (`#/council`) brings multi-agent debate and consensus to 
 - **Workflow** — assign to an analyst, status with reason, response deadlines (SLA) by priority,
   escalation of overdue cases, notes/timeline per incident, auto-close of stale incidents, and
   time-to-acknowledge / time-to-resolve metrics.
-- **Response actions** — block/unblock an IP at a server's firewall, collect read-only evidence,
-  or record a recommendation (disable account / isolate host). Blocking records its own undo.
+- **Response actions** — block/unblock an IP at a server's firewall, isolate a host or disable an
+  account through an EDR/identity/cloud connector, or collect read-only evidence. Every executed
+  action is a time-limited containment with a recorded undo (see [Response loop](#response-loop)).
 - **Playbooks** — ordered checklists per incident type (SSH brute force, web attack, network
   scan, generic); each step is a one-click proposed command.
 - **AI closure report** — a short *what happened / impact / root cause / what was done /
@@ -200,7 +269,7 @@ The **AI SOC Council** (`#/council`) brings multi-agent debate and consensus to 
 | AI | Any OpenAI-compatible `/chat/completions` endpoint (NVIDIA NIM, Ollama, LM Studio, OpenAI, OpenRouter, Groq, vLLM, …) |
 | External data | CISA KEV, FIRST EPSS, Ubuntu security tracker / Launchpad, OSV.dev |
 
-**Dependencies** (`backend/requirements.txt`): `fastapi`, `uvicorn`, `httpx`, `fpdf2`, `paramiko`.
+**Dependencies** (`backend/requirements.txt`): `fastapi`, `uvicorn`, `httpx`, `fpdf2`, `paramiko`, `cryptography` (Fernet secrets), `pyyaml` (Sigma rules). `pytest` for the test suite.
 
 ---
 
@@ -233,7 +302,9 @@ The **AI SOC Council** (`#/council`) brings multi-agent debate and consensus to 
 - **The AI analyst** runs a bounded tool-calling loop (max 12 tool calls per turn) over read-only
   data tools; responses stream to the browser as NDJSON with heartbeats.
 - **Everything consequential** (response actions, server commands) is proposed, approved by a
-  human, then executed and audited.
+  human, then executed and audited. Long AI work runs as background jobs with persisted event
+  logs, and the scheduler also runs Sigma rules, UEBA, threat-intel feeds, ticket sync,
+  containment expiry, hunts, AI-quality drift checks and the AEGIS cycles.
 
 ---
 
@@ -270,8 +341,15 @@ The **AI SOC Council** (`#/council`) brings multi-agent debate and consensus to 
 | `reports.py` / `report_pdf.py` | Scheduled security reports and PDF rendering |
 | `mailer.py` | Email delivery (Gmail/SMTP) and HTML templates |
 | `demo.py` | Loadable, clearly-flagged sample scenario |
+| `aegis.py` / `counter.py` / `integrity.py` | AEGIS AI defense, counter-defence and Live defence data, MCP/skill/memory pinning, HMAC audit chain |
+| `respond.py` / `responders.py` / `tickets.py` | Approval executor, containments, learned playbooks, chat approvals; EDR/identity/cloud connectors; two-way ticketing |
+| `sigma.py` / `ueba.py` / `threatintel.py` / `hunts.py` | Detection-as-code, behaviour baselines, threat-intel feeds, retro-hunt and AI hunts |
+| `aiquality.py` / `casebase.py` | Dispositions, accuracy metrics, drift, benchmarks; similar past cases |
+| `jobs.py` / `reliability.py` / `selfcheck.py` | Background jobs, run watchdog and auto-resume, pre-deploy self-check |
+| `handover.py` / `nlquery.py` | Shift handover report; plain-English event search |
 
 `web/`: `index.html`, `app.js` (the whole SPA), `styles.css`, `logos/`, `fonts/`.
+`backend/tests/`: pytest suite (no network or AI provider needed). `.github/workflows/ci.yml`: CI.
 
 ---
 
@@ -288,6 +366,9 @@ Configured on the **Integrations** page unless noted.
 | **Snort** | out | Alerts shipped to Loki (systemd-journal forwarder); read via Grafana |
 | **Generic intake** | in | `POST /api/v1/ingest/events` with a bearer token |
 | **Servers (SSH)** | out | Servers page; approval-gated command execution |
+| **CrowdStrike / Defender / Entra ID / Okta / AWS** | out | Response → Connectors; approval-gated containment with undo |
+| **Jira / ServiceNow / GitHub Issues** | in + out | Two-way ticket sync (polling + webhook) |
+| **Threat-intel feeds** | out (pull) | abuse.ch, Spamhaus, ET, CINS, blocklist.de; OTX and MISP with a key |
 | **Email** | out | Gmail app password or SMTP |
 | **CISA KEV / FIRST EPSS / Ubuntu / OSV** | out | Public feeds, cached locally for vuln & patch data |
 
@@ -305,6 +386,16 @@ Requires Python 3.11+ (no Node, Docker or database server).
 The script creates a virtual environment, installs `backend/requirements.txt`, and starts Uvicorn
 with auto-reload. First visit asks you to create the admin account. **Overview → Load demo data**
 adds a flagged sample scenario to explore before connecting anything.
+
+On Linux, `./deploy.sh` installs or updates the service. It runs the pre-deploy self-check
+(`python -m app.selfcheck`) against a copy of the live database first and rolls back if it fails.
+
+Run the tests (no network or AI provider needed):
+
+```bash
+cd backend && pip install -r requirements.txt pytest
+CERBERUS_NO_SCHEDULER=1 python -m pytest -q
+```
 
 > Exposing on `0.0.0.0` serves plain HTTP — keep it on a trusted network or put a TLS reverse
 > proxy (or a tunnel such as Cloudflare) in front.
@@ -341,7 +432,13 @@ under the current user's account; it does not start before that user signs in.
 ## Security model
 
 - **Human-in-the-loop.** The AI investigates and proposes; a human approves anything that changes
-  a firewall, an account, or a host. Response actions and server commands are never automatic.
+  a firewall, an account, or a host. The one exception is AEGIS machine-speed containment: **off by
+  default**, enabled only by an admin, limited to addresses that hit a trap and were seen by two
+  sensors, rolled back automatically (1 hour by default) and flagged for review.
+- **AI defended against AI.** Telemetry is untrusted. AEGIS scans every tool result, taints runs
+  that read injections, fences data with secret per-run markers, has a second model review every
+  containment proposal, pins MCP tools, skills and memories, and trips a circuit breaker that
+  pauses AI autonomy when an agent behaves abnormally.
 - **Bounded AI.** The analyst only has read-only data tools plus the approval-gated command tool,
   a fixed tool-call budget, and audited calls. Data from your systems is treated as untrusted and
   cannot steer the model into running commands on its own.
@@ -351,7 +448,7 @@ under the current user's account; it does not start before that user signs in.
 - **Least privilege.** Grafana access uses a read-only service-account token; Wazuh is pulled, not
   modified; a dedicated low-privilege SSH account is recommended per server.
 - **Auditing.** Proposals, approvals, executions, status changes and AI tool calls are written to
-  the audit log.
+  the audit log, which is HMAC-chained so edits, deletions and truncation are detectable.
 - **Roles.** Admins manage integrations, servers, users and approvals; analysts investigate and
   work the queue.
 
@@ -385,5 +482,12 @@ It does not infer successful sign-ins to web applications from access logs. Clou
 redact email addresses, IP addresses and common credential patterns before sending prompts;
 this can reduce an external model's ability to investigate an exact address. Local model
 endpoints receive the original evidence.
+
+Delivered since: AEGIS adversarial-AI defense and its counter-defence layer with the Live defence
+view; the response loop (approve-and-run, self-undoing containments, EDR/identity/cloud
+connectors, learned playbooks, chat approvals, On-call, two-way ticketing); Sigma & YARA-lite
+detection-as-code, UEBA and threat-intel feeds; retro-hunt and AI threat hunts; AI quality
+metrics, drift, benchmarks, similar cases and a token budget; background jobs, auto-resume,
+pre-deploy self-check, shift handover, plain-English search, and an automated test suite with CI.
 
 See [Plan.md](Plan.md) for the original design.
